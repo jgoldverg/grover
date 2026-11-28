@@ -29,8 +29,8 @@ __pycache__/
 # fablib logs written by fabric/survey.py
 /grover-*.log
 
-# FABRIC reservation state: one machine's slice ids, IPs and key paths
-/experiments/*/reservation*
-/experiments/*/endpoints.json
-/experiments/*/verification.json
-/experiments/*/watch.log
+# compiled test binaries (go test -c / -cpuprofile)
+*.test
+
+# raw experiment output; back this up elsewhere
+/experiments/
