@@ -22,3 +22,15 @@ gorover_credentials.toml
 # python
 __pycache__/
 *.pyc
+
+# created by `go mod vendor` (scripts/install_deps.sh); modules come from go.sum
+/vendor/
+
+# fablib logs written by fabric/survey.py
+/grover-*.log
+
+# FABRIC reservation state: one machine's slice ids, IPs and key paths
+/experiments/*/reservation*
+/experiments/*/endpoints.json
+/experiments/*/verification.json
+/experiments/*/watch.log

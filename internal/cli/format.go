@@ -160,14 +160,18 @@ func printJobSummary(w io.Writer, j *pb.Job) {
 	fmt.Fprintf(t, "job\t%s\n", j.GetJobId())
 	fmt.Fprintf(t, "role\t%s\n", roleName(j.GetRole()))
 	fmt.Fprintf(t, "state\t%s\n", stateName(j.GetState()))
-	if j.GetRouteId() != "" || j.GetSessionId() != "" {
-		fmt.Fprintf(t, "route / session\t%s / %s\n", dash(j.GetRouteId()), dash(j.GetSessionId()))
+	if j.GetRouteId() != "" {
+		fmt.Fprintf(t, "route\t%s\n", j.GetRouteId())
 	}
 	fmt.Fprintf(t, "protocol\t%s\n", protoName(j.GetProtocol()))
 	fmt.Fprintf(t, "destination\t%s %s\n", j.GetDestination(), dataSuffix(j))
 	fmt.Fprintf(t, "files\t%d done, %d failed, %d active of %d\n", j.GetFilesDone(), j.GetFilesFailed(), j.GetFilesActive(), j.GetFilesTotal())
 	fmt.Fprintf(t, "bytes\t%s of %s (%s)\n", formatBytes(j.GetBytesDone()), formatBytes(j.GetBytesTotal()), percent(j.GetBytesDone(), j.GetBytesTotal()))
-	fmt.Fprintf(t, "throughput\t%s now, %s average\n", formatRate(j.GetCurrentBps()), formatRate(j.GetAverageBps()))
+	if j.GetFinishedAtUnixNano() == 0 {
+		fmt.Fprintf(t, "throughput\t%s now, %s average\n", formatRate(j.GetCurrentBps()), formatRate(j.GetAverageBps()))
+	} else {
+		fmt.Fprintf(t, "throughput\t%s\n", formatRate(j.GetAverageBps()))
+	}
 	fmt.Fprintf(t, "elapsed\t%s\n", formatDuration(jobElapsed(j)))
 	if j.GetRetransmits() > 0 || j.GetRttMs() > 0 {
 		fmt.Fprintf(t, "udp\t%d retransmits, rtt %.2f ms\n", j.GetRetransmits(), j.GetRttMs())
@@ -215,6 +219,10 @@ func printFiles(w io.Writer, files []*pb.FileState) {
 
 // progressLine is the single-line live view of a running job.
 func progressLine(j *pb.Job) string {
+	if j.GetFinishedAtUnixNano() != 0 {
+		return fmt.Sprintf("%s  %s  files %d/%d  %s  %s", stateName(j.GetState()), formatBytes(j.GetBytesDone()),
+			j.GetFilesDone(), j.GetFilesTotal(), formatRate(j.GetAverageBps()), formatDuration(jobElapsed(j)))
+	}
 	return fmt.Sprintf("%s  %s  %s/%s  files %d/%d  %s  streams %d  %s",
 		stateName(j.GetState()), percent(j.GetBytesDone(), j.GetBytesTotal()),
 		formatBytes(j.GetBytesDone()), formatBytes(j.GetBytesTotal()),

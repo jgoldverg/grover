@@ -1,7 +1,6 @@
 // Package routes persists named route configs as a small JSON file:
 //
-//	{"routes": [{"name": "uc-tacc", "source": "uc:22444", "destination": "tacc:22444",
-//	             "via": [], "protocol": "tcp", "connection_origin": "source", ...}]}
+//	{"routes": [{"name": "uc-tacc", "a": "uc:22444", "b": "tacc:22444", "via": []}]}
 //
 // Routes are network metadata only: never file paths or job state.
 package routes
@@ -11,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -39,14 +39,13 @@ type fileJSON struct {
 }
 
 type routeJSON struct {
-	Name        string    `json:"name"`
-	Source      string    `json:"source"`
-	Destination string    `json:"destination"`
-	Via         []string  `json:"via,omitempty"`
-	Protocol    string    `json:"protocol"`
-	ConnectFrom string    `json:"connection_origin"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	Name      string    `json:"name"`
+	A         string    `json:"a"`
+	B         string    `json:"b"`
+	Via       []string  `json:"via,omitempty"`
+	Dialer    string    `json:"dialer,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // Open loads the store; a missing file is an empty store.
@@ -66,15 +65,20 @@ func Open(path string) (*Store, error) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, fmt.Errorf("parse route store %s: %w", path, err)
 	}
+	skipped := false
 	for _, rj := range f.Routes {
-		r, err := fromJSON(rj)
-		if err == nil {
-			r, err = Normalize(r)
-		}
+		r, err := Normalize(fromJSON(rj))
 		if err != nil {
-			return nil, fmt.Errorf("route store %s: route %q: %w", path, rj.Name, err)
+			slog.Warn("ignoring stored route; recreate it with grover route put", "route", rj.Name, "path", path, "error", err)
+			skipped = true
+			continue
 		}
 		s.routes[r.Name] = r
+	}
+	if skipped { // the next save rewrites the file, so keep what was ignored
+		if err := os.WriteFile(path+".old", data, 0o600); err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -83,29 +87,28 @@ func Open(path string) (*Store, error) {
 func Normalize(in *pb.Route) (*pb.Route, error) {
 	r := proto.Clone(in).(*pb.Route)
 	r.Name = strings.TrimSpace(r.Name)
-	r.Source = strings.TrimSpace(r.Source)
-	r.Destination = strings.TrimSpace(r.Destination)
+	r.A = strings.TrimSpace(r.A)
+	r.B = strings.TrimSpace(r.B)
+	r.Dialer = strings.TrimSpace(r.Dialer)
 	switch {
 	case r.Name == "":
 		return nil, fmt.Errorf("%w: name is required", ErrInvalid)
 	case strings.ContainsAny(r.Name, " \t\r\n/\\"):
 		return nil, fmt.Errorf("%w: name %q must not contain whitespace or slashes", ErrInvalid, r.Name)
-	case r.Source == "" || r.Destination == "":
-		return nil, fmt.Errorf("%w: source and destination are required", ErrInvalid)
-	}
-	if r.Protocol == pb.DataProtocol_DATA_PROTOCOL_UNSPECIFIED {
-		r.Protocol = pb.DataProtocol_DATA_PROTOCOL_TCP
-	}
-	if r.ConnectFrom == pb.ConnectionOrigin_CONNECTION_ORIGIN_UNSPECIFIED {
-		r.ConnectFrom = pb.ConnectionOrigin_CONNECTION_ORIGIN_SOURCE
-	}
-	if r.ConnectFrom == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION && r.Protocol != pb.DataProtocol_DATA_PROTOCOL_TCP {
-		return nil, fmt.Errorf("%w: connect_from=destination is only supported for tcp", ErrInvalid)
+	case r.A == "" || r.B == "":
+		return nil, fmt.Errorf("%w: two nodes are required", ErrInvalid)
+	case r.A == r.B:
+		return nil, fmt.Errorf("%w: the two ends must be different nodes", ErrInvalid)
+	case r.Dialer != "" && r.Dialer != r.A && r.Dialer != r.B:
+		return nil, fmt.Errorf("%w: dialer must be one of the two ends", ErrInvalid)
 	}
 	var via []string
 	for _, hop := range r.Via {
 		if hop = strings.TrimSpace(hop); hop == "" {
 			continue
+		}
+		if hop == r.A || hop == r.B {
+			return nil, fmt.Errorf("%w: relay %q is also an end of the route", ErrInvalid, hop)
 		}
 		if strings.Contains(hop, "/") {
 			return nil, fmt.Errorf("%w: relay %q must be host:port", ErrInvalid, hop)
@@ -203,27 +206,17 @@ func (s *Store) saveLocked() error {
 
 func toJSON(r *pb.Route) routeJSON {
 	return routeJSON{
-		Name: r.Name, Source: r.Source, Destination: r.Destination, Via: r.Via,
-		Protocol:    ProtocolName(r.Protocol),
-		ConnectFrom: OriginName(r.ConnectFrom),
-		CreatedAt:   time.Unix(0, r.CreatedAtUnixNano).UTC(),
-		UpdatedAt:   time.Unix(0, r.UpdatedAtUnixNano).UTC(),
+		Name: r.Name, A: r.A, B: r.B, Via: r.Via, Dialer: r.Dialer,
+		CreatedAt: time.Unix(0, r.CreatedAtUnixNano).UTC(),
+		UpdatedAt: time.Unix(0, r.UpdatedAtUnixNano).UTC(),
 	}
 }
 
-func fromJSON(j routeJSON) (*pb.Route, error) {
-	p, err := ParseProtocol(j.Protocol)
-	if err != nil {
-		return nil, err
-	}
-	o, err := ParseOrigin(j.ConnectFrom)
-	if err != nil {
-		return nil, err
-	}
+func fromJSON(j routeJSON) *pb.Route {
 	return &pb.Route{
-		Name: j.Name, Source: j.Source, Destination: j.Destination, Via: j.Via, Protocol: p, ConnectFrom: o,
+		Name: j.Name, A: j.A, B: j.B, Via: j.Via, Dialer: j.Dialer,
 		CreatedAtUnixNano: j.CreatedAt.UnixNano(), UpdatedAtUnixNano: j.UpdatedAt.UnixNano(),
-	}, nil
+	}
 }
 
 // ProtocolName is the lowercase name used in JSON, flags and output.

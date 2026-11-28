@@ -1,0 +1,6 @@
+{
+  "fabric_rc": "~/.ssh/fabric/fabric_rc",
+  "token_location": "/absolute/path/to/token.json",
+  "project_id": "YOUR_PROJECT_ID",
+  "bastion_username": "YOUR_BASTION_USERNAME"
+}

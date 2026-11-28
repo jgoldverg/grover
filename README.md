@@ -38,14 +38,15 @@ kill $(cat .grover-local/*.pid)
 | Thing | What it is | Where it lives |
 |---|---|---|
 | **Profile** | A named node: control address + TLS settings. Profile names work as location prefixes (`uc:/data`). | `~/.grover/cli_config.toml` |
-| **Route** | A named path: source node, relays (`--via`), destination node, protocol, and who dials (`--connect-from`). No file paths. | `routes.json` on the default node |
-| **Session** | A prepared route: open data endpoints, relay forwards, and a token. Runs many jobs, one at a time. Lives until `route close` or a groverd restart. | memory of the route's source node |
+| **Route** | A named two-way path between two nodes: the ends, relays (`--via`), and optionally the only end that can dial (`--dialer`). No direction, protocol, or file paths. | `routes.json` on the default node |
+| **Session** | What one direction and protocol of a route has open: endpoints, relay forwards, a token. Opened by the first transfer, reused afterwards, one job at a time. | memory of the sending node |
 | **Job** | One transfer: source paths → destination directory, with tuning. | the source node; the destination node reports its receive-side view under the same id |
 
-Bytes always flow source → destination. `--connect-from destination` only
-changes who opens the TCP connections, for nodes that can only dial out
-(private/EDU networks). To move data the other way, define a route with the
-endpoints swapped.
+Each transfer picks its direction (from the nodes it names) and its protocol.
+
+For a node that can only dial out (NAT, private networks), say so on the route:
+`--dialer edu`. Uploads and downloads then both work over TCP; UDP can be sent
+from the dialing node but not to it.
 
 ## Using it
 
@@ -74,15 +75,22 @@ A source file lands at `<dest>/<name>`. A source directory's contents land under
 `host:port:/abs/path`, or `[ipv6]:port:/abs/path`. A source can also be
 `synthetic://<bytes>/<name>`, which generates zeros without disk reads.
 
-### Routes and sessions
+### Routes
 
 ```sh
-grover route put uc-tacc --source uc --destination tacc --protocol udp
-grover route put edu-in  --source uc --destination edu  --connect-from destination
-grover route prepare uc-tacc
-grover transfer --route uc-tacc -c 8 -P 4 /data/run1 /scratch/in    # plain paths on the route's nodes
-grover transfer --route uc-tacc --detach /data/run2 /scratch/in
-grover route status uc-tacc     # sessions, per-hop relay counters, active job
+grover route put uc-tacc          --between uc,tacc
+grover route put uc-tacc-via-dall --between uc,tacc --via dall
+grover route put uc-edu           --between uc,edu --dialer edu
+
+grover transfer --route uc-tacc -P 8 uc:/data/run1 tacc:/scratch/in
+grover transfer --route uc-tacc -P 8 tacc:/scratch/out uc:/data/in       # same route, other way
+grover transfer --route uc-tacc --protocol udp uc:/data/run1 tacc:/scratch/in
+grover transfer --route uc-tacc --detach uc:/data/run2 tacc:/scratch/in
+
+grover route list
+grover route status              # everything open on every route
+grover route status uc-tacc      # plus data addresses and relay counters
+grover route prepare uc-tacc --protocol tcp,udp    # optional: open ahead of timed runs
 grover route close uc-tacc
 ```
 
@@ -118,13 +126,12 @@ node's default" (from groverd's config or flags).
 ### Schedules (GreenTransferScheduler)
 
 ```sh
-grover route prepare tacc_buff
-grover schedule run schedule.csv --route-key tacc_buff --destination-root /scratch/grover
-grover schedule run schedule.csv --route-key tacc_buff --destination-root /scratch/grover --time-scale 0 --limit 5 --dry-run
+grover schedule run schedule.csv --route-key tacc_buff --destination buff:/scratch/grover
+grover schedule run schedule.csv --route-key tacc_buff --destination buff:/scratch/grover --time-scale 0 --limit 5 --dry-run
 ```
 
-Each row becomes a synthetic transfer of `allocated_bytes` over the route's
-session. Rows are grouped into slots by `forecast_id × slot_duration_seconds`,
+Each row becomes a synthetic transfer of `allocated_bytes` over the route,
+sent from its other end. Rows are grouped into slots by `forecast_id × slot_duration_seconds`,
 and `flow_count` sets streams per file. Output is deleted after each row unless
 `--keep-data` is set.
 
@@ -135,7 +142,7 @@ Queued one-off transfers: `grover schedule add <route> <src>... <dst> --in 30m`,
 
 ```sh
 groverd --config /etc/grover/server.toml
-groverd --insecure-control --data-advertise-host 10.0.0.5 --data-port-min 30000 --data-port-max 30199
+groverd --insecure-control --control-host 127.0.0.1 --data-port-min 30000 --data-port-max 30199
 ```
 
 Config file (all keys optional; flags override the file, the file overrides defaults):
@@ -149,7 +156,7 @@ log_level = "info"          # debug adds file:line to every log line
 log_format = "text"         # or json
 
 data_bind_host = "0.0.0.0"
-data_advertise_host = "10.0.0.5"   # the address OTHER nodes use to reach this one
+# data_advertise_host = "203.0.113.5"  # only to force one address, e.g. behind NAT
 data_port_min = 30000              # 0/0 = OS ephemeral ports
 data_port_max = 30199
 
@@ -164,6 +171,19 @@ parallelism = 1
 udp_mtu = 8972
 udp_window_packets = 16384
 ```
+
+Data addresses are chosen per hop, so multi-homed nodes and relays need no
+address configuration. `route prepare` picks the listener's address on the
+narrowest subnet it shares with the dialing node, and the dialing node tests it.
+If two nodes share no subnet (typical across the internet), set
+`data_advertise_host` on the listening node to an address the other can dial.
+With `data_bind_host = "0.0.0.0"` only IPv4 addresses are considered.
+
+`control_host = "127.0.0.1"` makes the control API reachable only locally, e.g.
+through an SSH tunnel. Use it whenever `insecure_control` is on.
+
+For FABRIC, `fabric/survey.py` reserves, configures, and deploys everything; see
+[fabric/README.md](fabric/README.md).
 
 Unknown keys are logged as warnings at startup, so stale configs show up.
 `groverd --help` lists every flag.

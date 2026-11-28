@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/jgoldverg/grover/internal/config"
 	"github.com/jgoldverg/grover/internal/orchestrate"
 	"github.com/jgoldverg/grover/internal/pb"
+	"github.com/jgoldverg/grover/internal/routes"
 	"github.com/jgoldverg/grover/internal/tuning"
 )
 
@@ -28,6 +30,7 @@ type queued struct {
 	Route       string        `json:"route"`
 	Sources     []string      `json:"sources"`
 	Destination string        `json:"destination"`
+	Protocol    string        `json:"protocol"`
 	RunAt       time.Time     `json:"run_at"`
 	Tuning      tuning.Tuning `json:"tuning"`
 	State       string        `json:"state"` // pending | running | done | failed
@@ -111,13 +114,13 @@ func parseRunAt(at string, delay time.Duration, now time.Time) (time.Time, error
 }
 
 func scheduleAdd(a *app) *cobra.Command {
-	var store, id, at string
+	var store, id, at, protocol string
 	var in time.Duration
 	var tf tuningFlags
 	cmd := &cobra.Command{
 		Use:     "add <route> <source>... <destination-dir>",
 		Short:   "Queue a transfer over a route for later",
-		Example: "  grover schedule add uc-tacc /data/run1 /scratch/in --in 30m -P 4",
+		Example: "  grover schedule add uc-tacc uc:/data/run1 tacc:/scratch/in --in 30m -P 4",
 		Args:    cobra.MinimumNArgs(3),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			runAt, err := parseRunAt(at, in, time.Now())
@@ -134,6 +137,12 @@ func scheduleAdd(a *app) *cobra.Command {
 			if strings.ContainsAny(id, " /\\") {
 				return errorf("--id must not contain spaces or slashes")
 			}
+			if _, _, err := parseLocations(args[1:]); err != nil {
+				return err
+			}
+			if _, err := routes.ParseProtocol(protocol); err != nil {
+				return err
+			}
 			q, err := loadQueue(store)
 			if err != nil {
 				return err
@@ -144,7 +153,7 @@ func scheduleAdd(a *app) *cobra.Command {
 				}
 			}
 			e := queued{ID: id, Route: args[0], Sources: args[1 : len(args)-1], Destination: args[len(args)-1],
-				RunAt: runAt, Tuning: t, State: "pending", UpdatedAt: time.Now().UTC()}
+				Protocol: protocol, RunAt: runAt, Tuning: t, State: "pending", UpdatedAt: time.Now().UTC()}
 			q.Entries = append(q.Entries, e)
 			if err := saveQueue(store, q); err != nil {
 				return err
@@ -155,6 +164,7 @@ func scheduleAdd(a *app) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&store, "queue", "", "queue file (default ~/.grover/scheduled_jobs.json)")
 	cmd.Flags().StringVar(&id, "id", "", "entry id (default random)")
+	cmd.Flags().StringVar(&protocol, "protocol", "tcp", "data protocol: tcp|udp")
 	cmd.Flags().StringVar(&at, "at", "", "run time, RFC3339")
 	cmd.Flags().DurationVar(&in, "in", 0, "run after this delay, e.g. 30m")
 	tf.register(cmd.Flags())
@@ -254,21 +264,23 @@ func scheduleRunPending(a *app) *cobra.Command {
 
 func runQueued(cmd *cobra.Command, a *app, e queued) (*pb.Job, error) {
 	ctx := cmd.Context()
-	r, err := a.route(ctx, e.Route)
+	srcs, dst, err := parseLocations(append(slices.Clone(e.Sources), e.Destination))
 	if err != nil {
 		return nil, err
 	}
-	src, err := a.conn(ctx, r.Source)
+	src, spec, err := a.onRoute(ctx, e.Route, srcs, dst, e.Protocol)
 	if err != nil {
 		return nil, err
 	}
-	s, err := orchestrate.Pick(ctx, src, r.Name, "")
+	s, err := orchestrate.Acquire(ctx, a.pool, spec)
 	if err != nil {
 		return nil, err
 	}
-	job, err := src.Transfers.StartJob(ctx, &pb.StartJobRequest{
-		JobId: "queued-" + e.ID, SessionId: s.SessionId, Sources: e.Sources, Destination: e.Destination, Tuning: e.Tuning.PB(),
-	})
+	req := &pb.StartJobRequest{JobId: "queued-" + e.ID, SessionId: s.SessionId, Destination: dst.Path, Tuning: e.Tuning.PB()}
+	for _, l := range srcs {
+		req.Sources = append(req.Sources, l.Path)
+	}
+	job, err := src.Transfers.StartJob(ctx, req)
 	if err != nil {
 		return nil, err
 	}

@@ -33,9 +33,14 @@ type node struct {
 
 func startNode(t *testing.T) *node {
 	t.Helper()
+	return startNodeOn(t, "127.0.0.1", "127.0.0.1")
+}
+
+func startNodeOn(t *testing.T, bind, advertise string) *node {
+	t.Helper()
 	cfg := config.DefaultServer()
 	cfg.InsecureControl = true
-	cfg.DataBindHost, cfg.DataAdvertiseHost = "127.0.0.1", "127.0.0.1"
+	cfg.DataBindHost, cfg.DataAdvertiseHost = bind, advertise
 	cfg.JobLogDir = t.TempDir()
 	cfg.RouteStoreFile = filepath.Join(t.TempDir(), "routes.json")
 	srv, err := server.New(cfg, nil)
@@ -186,6 +191,47 @@ func TestRoutes(t *testing.T) {
 	}
 }
 
+// No node is told what to advertise: every hop's address comes from the
+// interfaces the two ends share.
+func TestAddressesAreChosenPerHop(t *testing.T) {
+	ctx := context.Background()
+	pool := newPool(t)
+	src, relay, dst := startNodeOn(t, "0.0.0.0", ""), startNodeOn(t, "0.0.0.0", ""), startNodeOn(t, "0.0.0.0", "")
+	c, err := pool.Get(ctx, src.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := c.Nodes.GetInfo(ctx, &pb.Empty{}); err != nil {
+		t.Fatal(err)
+	} else if len(info.DataPrefixes) == 0 {
+		t.Skip("no non-loopback interface")
+	}
+	for _, proto := range []pb.DataProtocol{pb.DataProtocol_DATA_PROTOCOL_TCP, pb.DataProtocol_DATA_PROTOCOL_UDP} {
+		for _, origin := range []pb.ConnectionOrigin{pb.ConnectionOrigin_CONNECTION_ORIGIN_SOURCE, pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION} {
+			if proto == pb.DataProtocol_DATA_PROTOCOL_UDP && origin == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION {
+				continue
+			}
+			sess, err := orchestrate.Prepare(ctx, pool, orchestrate.Spec{
+				Source: src.addr, Destination: dst.addr, Via: []string{relay.addr}, Protocol: proto, ConnectFrom: origin,
+			})
+			if err != nil {
+				t.Fatalf("%s/%s: %v", proto, origin, err)
+			}
+			for _, ep := range []*pb.DataEndpoint{sess.Hops[0].Ingress, sess.Hops[0].Egress, sess.Destination.Data} {
+				if ep.GetHost() == "" || ep.GetPort() == 0 {
+					t.Fatalf("%s/%s: unresolved address in %v", proto, origin, sess)
+				}
+			}
+			if f := runJob(t, pool, src, sess.SessionId, []string{transfer.SyntheticSource(100_000, "x.bin")}, t.TempDir(), nil); f.State != pb.RuntimeState_RUNTIME_STATE_DONE {
+				t.Fatalf("%s/%s: %s", proto, origin, f.Error)
+			}
+			if err := orchestrate.Close(ctx, pool, src.addr, sess.SessionId); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 func TestCloseRefusesBusySessionAndAbortFrees(t *testing.T) {
 	ctx := context.Background()
 	src, dst := startNode(t), startNode(t)
@@ -232,20 +278,20 @@ func TestPrepareRollsBackOnFailure(t *testing.T) {
 
 func TestRouteStoreAndHistoryOverRPC(t *testing.T) {
 	ctx := context.Background()
-	n := startNode(t)
+	n, dst := startNode(t), startNode(t)
 	pool := newPool(t)
 	c, _ := pool.Get(ctx, n.addr)
-	if _, err := c.Routes.PutRoute(ctx, &pb.Route{Name: "loop", Source: n.addr, Destination: n.addr}); err != nil {
+	if _, err := c.Routes.PutRoute(ctx, &pb.Route{Name: "pair", A: n.addr, B: dst.addr}); err != nil {
 		t.Fatal(err)
 	}
-	r, err := c.Routes.GetRoute(ctx, &pb.RouteRef{Name: "loop"})
-	if err != nil || r.Protocol != pb.DataProtocol_DATA_PROTOCOL_TCP {
+	r, err := c.Routes.GetRoute(ctx, &pb.RouteRef{Name: "pair"})
+	if err != nil || r.A != n.addr || r.B != dst.addr {
 		t.Fatalf("route: %v %v", r, err)
 	}
 	if _, err := c.Routes.GetRoute(ctx, &pb.RouteRef{Name: "nope"}); status.Code(err) != codes.NotFound {
 		t.Fatalf("missing route should be NotFound, got %v", err)
 	}
-	sess, err := orchestrate.Prepare(ctx, pool, orchestrate.SpecFromRoute(r, ""))
+	sess, err := acquire(ctx, pool, r, n.addr, dst.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +299,8 @@ func TestRouteStoreAndHistoryOverRPC(t *testing.T) {
 	if final.State != pb.RuntimeState_RUNTIME_STATE_DONE {
 		t.Fatal(final.Error)
 	}
-	// Wait for the destination record (same node) to finalize, then read history.
+	dc, _ := pool.Get(ctx, dst.addr)
+	// Wait for the destination record to finalize, then read history.
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		list, err := c.History.ListHistory(ctx, &pb.ListHistoryRequest{})
@@ -261,7 +308,11 @@ func TestRouteStoreAndHistoryOverRPC(t *testing.T) {
 			t.Fatal(err)
 		}
 		roles := map[pb.EndpointRole]bool{}
-		for _, e := range list.Jobs {
+		received, err := dc.History.ListHistory(ctx, &pb.ListHistoryRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range append(list.Jobs, received.Jobs...) {
 			if e.JobId == final.JobId && e.State == pb.RuntimeState_RUNTIME_STATE_DONE {
 				roles[e.Role] = true
 			}
@@ -282,6 +333,54 @@ func TestRouteStoreAndHistoryOverRPC(t *testing.T) {
 	if err != nil || len(snaps.Jobs) == 0 {
 		t.Fatalf("snapshots: %v", err)
 	}
+}
+
+func acquire(ctx context.Context, pool *client.Pool, r *pb.Route, from, to string) (*pb.RouteSession, error) {
+	spec, err := orchestrate.RouteSpec(r, from, to, pb.DataProtocol_DATA_PROTOCOL_TCP)
+	if err != nil {
+		return nil, err
+	}
+	return orchestrate.Acquire(ctx, pool, spec)
+}
+
+func TestAcquireReusesAndReplacesSessions(t *testing.T) {
+	ctx := context.Background()
+	src, relay, dst := startNode(t), startNode(t), startNode(t)
+	pool := newPool(t)
+	r := &pb.Route{Name: "r", A: src.addr, B: dst.addr, Via: []string{relay.addr}}
+	first, err := acquire(ctx, pool, r, src.addr, dst.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := acquire(ctx, pool, r, src.addr, dst.addr); err != nil || again.SessionId != first.SessionId {
+		t.Fatalf("idle session should be reused: %v %v", again.GetSessionId(), err)
+	}
+	// The far end loses its endpoint, as after a restart.
+	if err := dst.srv.Transfers.CloseEndpoint(first.Destination.EndpointId); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := acquire(ctx, pool, r, src.addr, dst.addr)
+	if err != nil || fresh.SessionId == first.SessionId {
+		t.Fatalf("dead session should be replaced: %v %v", fresh.GetSessionId(), err)
+	}
+	if n := len(relay.srv.Relays.List("", "")); n != 1 {
+		t.Fatalf("replaced session left %d forwards on the relay, want 1", n)
+	}
+	// Editing the route must not keep using the old path.
+	direct := &pb.Route{Name: "r", A: src.addr, B: dst.addr}
+	if s, err := acquire(ctx, pool, direct, src.addr, dst.addr); err != nil || len(s.Hops) != 0 {
+		t.Fatalf("edited route should open a new path: %v %v", s, err)
+	}
+	// A busy session is not shared; a second one is opened.
+	c, _ := pool.Get(ctx, src.addr)
+	job, err := c.Transfers.StartJob(ctx, &pb.StartJobRequest{SessionId: fresh.SessionId, Sources: []string{transfer.SyntheticSource(50<<30, "huge")}, Destination: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, err := acquire(ctx, pool, r, src.addr, dst.addr); err != nil || s.SessionId == fresh.SessionId {
+		t.Fatalf("busy session was handed out: %v %v", s.GetSessionId(), err)
+	}
+	_, _ = c.Transfers.AbortJob(ctx, &pb.JobRef{JobId: job.JobId})
 }
 
 func TestLocalCopyWithoutSession(t *testing.T) {

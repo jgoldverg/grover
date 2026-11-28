@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -162,6 +163,18 @@ func (p *reversePool) shutdown() {
 	})
 }
 
+// errProbe marks a reachability probe: answered, then closed.
+var errProbe = errors.New("reachability probe")
+
+// logRejected reports a refused connection; probes are expected and quiet.
+func logRejected(c net.Conn, err error) {
+	level := slog.LevelWarn
+	if errors.Is(err, errProbe) {
+		level = slog.LevelDebug
+	}
+	slog.Log(context.Background(), level, "tcp data connection rejected", "remote", c.RemoteAddr().String(), "error", err)
+}
+
 // clientHandshake is run by whichever side dialed.
 func clientHandshake(c net.Conn, token []byte) error {
 	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
@@ -183,6 +196,9 @@ func serverHandshake(c net.Conn, token []byte) error {
 	ok := wire.TokenEqual(got, token)
 	if err := wire.WriteHelloStatus(c, ok); err != nil {
 		return err
+	}
+	if !ok && wire.IsProbe(got) {
+		return errProbe
 	}
 	if !ok {
 		return errors.New("rejected data connection with bad token")

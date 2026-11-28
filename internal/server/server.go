@@ -33,6 +33,7 @@ import (
 type Server struct {
 	cfg       config.Server
 	grpc      *grpc.Server
+	ports     *dataport.Allocator
 	Transfers *transfer.Manager
 	Relays    *relay.Manager
 	Routes    *routes.Store
@@ -74,6 +75,7 @@ func New(cfg config.Server, monitor *energy.RAPLMonitor) (*Server, error) {
 	s := &Server{
 		cfg:       cfg,
 		grpc:      grpc.NewServer(opts...),
+		ports:     ports,
 		Transfers: transfers,
 		Relays:    relay.NewManager(ports),
 		Routes:    routeStore,
@@ -81,6 +83,7 @@ func New(cfg config.Server, monitor *energy.RAPLMonitor) (*Server, error) {
 		History:   history.NewReader(cfg.JobLogDir),
 	}
 	pb.RegisterTransferControlServer(s.grpc, &transferService{s: s})
+	pb.RegisterNodeControlServer(s.grpc, &nodeService{s: s})
 	pb.RegisterRelayControlServer(s.grpc, &relayService{s: s})
 	pb.RegisterRouteControlServer(s.grpc, &routeService{s: s})
 	pb.RegisterSessionControlServer(s.grpc, &sessionService{s: s})
@@ -91,7 +94,7 @@ func New(cfg config.Server, monitor *energy.RAPLMonitor) (*Server, error) {
 
 // Run listens on the configured port and serves until ctx is cancelled.
 func (s *Server) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(s.cfg.Port)))
+	ln, err := net.Listen("tcp", net.JoinHostPort(s.cfg.ControlHost, strconv.Itoa(s.cfg.Port)))
 	if err != nil {
 		return err
 	}

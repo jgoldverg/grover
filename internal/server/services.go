@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/jgoldverg/grover/internal/pb"
+	"github.com/jgoldverg/grover/internal/transfer"
 	"github.com/jgoldverg/grover/internal/tuning"
 )
 
@@ -75,6 +76,22 @@ func (t *transferService) WatchJob(req *pb.WatchJobRequest, stream pb.TransferCo
 
 func (t *transferService) DeletePath(_ context.Context, req *pb.DeletePathRequest) (*pb.Empty, error) {
 	return empty, t.s.Transfers.DeletePath(req.GetPath())
+}
+
+// ---------------------------------------------------------------- nodes
+
+type nodeService struct {
+	pb.UnimplementedNodeControlServer
+	s *Server
+}
+
+func (n *nodeService) GetInfo(context.Context, *pb.Empty) (*pb.NodeInfo, error) {
+	prefixes, err := n.s.ports.Prefixes()
+	return &pb.NodeInfo{DataAdvertiseHost: n.s.ports.AdvertiseHost(), DataPrefixes: prefixes}, err
+}
+
+func (n *nodeService) Probe(ctx context.Context, req *pb.ProbeRequest) (*pb.Empty, error) {
+	return empty, transfer.Probe(ctx, req.GetProtocol(), req.GetTarget())
 }
 
 // ---------------------------------------------------------------- relays

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -32,12 +33,28 @@ type Spec struct {
 	Connections uint32 // connect_from=destination: connections the destination keeps open
 }
 
-// SpecFromRoute builds a Spec for a stored route.
-func SpecFromRoute(r *pb.Route, sessionID string) Spec {
-	return Spec{
-		RouteID: r.GetName(), SessionID: sessionID, Source: r.GetSource(), Destination: r.GetDestination(),
-		Via: r.GetVia(), Protocol: r.GetProtocol(), ConnectFrom: r.GetConnectFrom(),
+// RouteSpec is the path a transfer from source to destination takes over a
+// route. Routes are two-way: the direction decides relay order and, when only
+// one end can dial, which side opens the connections.
+func RouteSpec(r *pb.Route, source, destination string, protocol pb.DataProtocol) (Spec, error) {
+	spec := Spec{
+		RouteID: r.GetName(), Source: source, Destination: destination,
+		Via: slices.Clone(r.GetVia()), Protocol: protocol, ConnectFrom: pb.ConnectionOrigin_CONNECTION_ORIGIN_SOURCE,
 	}
+	switch {
+	case source == r.GetA() && destination == r.GetB():
+	case source == r.GetB() && destination == r.GetA():
+		slices.Reverse(spec.Via)
+	default:
+		return Spec{}, fmt.Errorf("route %s does not connect %s and %s", r.GetName(), source, destination)
+	}
+	if r.GetDialer() == destination {
+		if protocol == pb.DataProtocol_DATA_PROTOCOL_UDP {
+			return Spec{}, fmt.Errorf("route %s: udp cannot send to the node that dials; use tcp", r.GetName())
+		}
+		spec.ConnectFrom = pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION
+	}
+	return spec, nil
 }
 
 // NewSessionID returns a readable unique session id.
@@ -91,14 +108,27 @@ func Prepare(ctx context.Context, pool *client.Pool, spec Spec) (_ *pb.RouteSess
 		if sess.Source, err = src.Transfers.PrepareEndpoint(ctx, req); err != nil {
 			return nil, fmt.Errorf("prepare source endpoint on %s: %w", src.Node.Name, err)
 		}
-		next := sess.Source.GetData()
-		for i := 0; i < len(spec.Via); i++ {
-			hop, err := createForward(ctx, pool, spec, sess.SessionId, i, next)
+		next, listener := sess.Source.GetData(), src
+		for i := range spec.Via {
+			hop, relay, err := createForward(ctx, pool, spec, sess.SessionId, i, listener, next)
 			if err != nil {
 				return nil, err
 			}
 			sess.Hops = append(sess.Hops, hop)
-			next = hop.Ingress
+			if i == 0 {
+				sess.Source.Data = hop.Egress
+			} else {
+				sess.Hops[i-1].Ingress = hop.Egress
+			}
+			next, listener = hop.Ingress, relay
+		}
+		if next, err = reachable(ctx, dst, listener, spec.Protocol, next); err != nil {
+			return nil, err
+		}
+		if n := len(sess.Hops); n > 0 {
+			sess.Hops[n-1].Ingress = next
+		} else {
+			sess.Source.Data = next
 		}
 		req = cloneReq(base)
 		req.Role, req.Dial, req.Token, req.Connections = pb.EndpointRole_ENDPOINT_ROLE_DESTINATION, next, sess.Source.GetToken(), spec.Connections
@@ -113,16 +143,29 @@ func Prepare(ctx context.Context, pool *client.Pool, spec Spec) (_ *pb.RouteSess
 		if sess.Destination, err = dst.Transfers.PrepareEndpoint(ctx, req); err != nil {
 			return nil, fmt.Errorf("prepare destination endpoint on %s: %w", dst.Node.Name, err)
 		}
-		next := sess.Destination.GetData()
+		next, listener := sess.Destination.GetData(), dst
 		hops := make([]*pb.Hop, len(spec.Via))
 		for i := len(spec.Via) - 1; i >= 0; i-- {
-			hop, err := createForward(ctx, pool, spec, sess.SessionId, i, next)
+			hop, relay, err := createForward(ctx, pool, spec, sess.SessionId, i, listener, next)
 			if err != nil {
 				return nil, err
 			}
 			hops[i] = hop
 			sess.Hops = append(sess.Hops, hop) // registered immediately for cleanup
-			next = hop.Ingress
+			if i == len(spec.Via)-1 {
+				sess.Destination.Data = hop.Egress
+			} else {
+				hops[i+1].Ingress = hop.Egress
+			}
+			next, listener = hop.Ingress, relay
+		}
+		if next, err = reachable(ctx, src, listener, spec.Protocol, next); err != nil {
+			return nil, err
+		}
+		if len(hops) > 0 {
+			hops[0].Ingress = next
+		} else {
+			sess.Destination.Data = next
 		}
 		sess.Hops = hops
 		sess.Data = next
@@ -135,18 +178,24 @@ func Prepare(ctx context.Context, pool *client.Pool, spec Spec) (_ *pb.RouteSess
 	return created, nil
 }
 
-func createForward(ctx context.Context, pool *client.Pool, spec Spec, sessionID string, i int, egress *pb.DataEndpoint) (*pb.Hop, error) {
+// createForward opens a forward on relay i toward next, which listens on
+// listener. The hop's Egress is the address the relay verified it can reach.
+func createForward(ctx context.Context, pool *client.Pool, spec Spec, sessionID string, i int, listener *client.Conn, next *pb.DataEndpoint) (*pb.Hop, *client.Conn, error) {
 	relay, err := pool.Get(ctx, spec.Via[i])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	egress, err := reachable(ctx, relay, listener, spec.Protocol, next)
+	if err != nil {
+		return nil, nil, err
 	}
 	fw, err := relay.Relays.CreateForward(ctx, &pb.CreateForwardRequest{
 		RouteId: spec.RouteID, SessionId: sessionID, HopIndex: uint32(i + 1), Protocol: spec.Protocol, Egress: egress,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create forward on relay %s: %w", relay.Node.Name, err)
+		return nil, nil, fmt.Errorf("create forward on relay %s: %w", relay.Node.Name, err)
 	}
-	return &pb.Hop{Index: uint32(i + 1), Control: relay.Node.Addr, ForwardId: fw.ForwardId, Ingress: fw.Ingress, Egress: fw.Egress}, nil
+	return &pb.Hop{Index: uint32(i + 1), Control: relay.Node.Addr, ForwardId: fw.ForwardId, Ingress: fw.Ingress, Egress: fw.Egress}, relay, nil
 }
 
 // Close tears down a session recorded on sourceNode. It refuses while a job
@@ -208,26 +257,52 @@ func release(ctx context.Context, pool *client.Pool, sess *pb.RouteSession) erro
 	return errors.Join(errs...)
 }
 
-// Pick returns the named session, or the newest READY session of the route.
-func Pick(ctx context.Context, src *client.Conn, routeID, sessionID string) (*pb.RouteSession, error) {
-	if sessionID != "" {
-		return src.Sessions.GetSession(ctx, &pb.SessionRef{SessionId: sessionID})
-	}
-	list, err := src.Sessions.ListSessions(ctx, &pb.ListSessionsRequest{RouteId: routeID})
+// Acquire returns an idle session matching spec, opening one if needed. A
+// session whose far side has gone away (e.g. a node restarted) is replaced.
+func Acquire(ctx context.Context, pool *client.Pool, spec Spec) (*pb.RouteSession, error) {
+	src, err := pool.Get(ctx, spec.Source)
 	if err != nil {
 		return nil, err
 	}
-	busy := 0
+	dst, err := pool.Get(ctx, spec.Destination)
+	if err != nil {
+		return nil, err
+	}
+	list, err := src.Sessions.ListSessions(ctx, &pb.ListSessionsRequest{RouteId: spec.RouteID})
+	if err != nil {
+		return nil, err
+	}
 	for _, s := range list.GetSessions() { // newest first
-		if s.GetState() == pb.RuntimeState_RUNTIME_STATE_READY {
-			return s, nil
+		if s.GetState() != pb.RuntimeState_RUNTIME_STATE_READY || s.GetProtocol() != spec.Protocol ||
+			s.GetDestinationControl() != dst.Node.Addr || s.GetConnectFrom() != spec.ConnectFrom || !sameRelays(s, spec, pool) {
+			continue
 		}
-		busy++
+		if s.GetConnectFrom() == pb.ConnectionOrigin_CONNECTION_ORIGIN_SOURCE {
+			if _, err := src.Nodes.Probe(ctx, &pb.ProbeRequest{Protocol: s.GetProtocol(), Target: s.GetData()}); err != nil {
+				slog.Info("replacing stale session", "session_id", s.SessionId, "error", err)
+				if err := Close(ctx, pool, spec.Source, s.SessionId); err != nil {
+					slog.Warn("closing stale session was incomplete", "session_id", s.SessionId, "error", err)
+				}
+				continue
+			}
+		}
+		return s, nil
 	}
-	if busy > 0 {
-		return nil, fmt.Errorf("all %d sessions of route %s are busy; wait, or run: grover route prepare %s", busy, routeID, routeID)
+	return Prepare(ctx, pool, spec)
+}
+
+// sameRelays reports whether a session still follows the route's relays, which
+// may have been edited since it was opened.
+func sameRelays(s *pb.RouteSession, spec Spec, pool *client.Pool) bool {
+	if len(s.GetHops()) != len(spec.Via) {
+		return false
 	}
-	return nil, fmt.Errorf("route %s has no prepared session on %s; run: grover route prepare %s", routeID, src.Node.Name, routeID)
+	for i, hop := range s.GetHops() {
+		if addr, err := pool.Addr(spec.Via[i]); err != nil || addr != hop.GetControl() {
+			return false
+		}
+	}
+	return true
 }
 
 // Watch streams job updates to fn until the job reaches a terminal state and

@@ -7,6 +7,7 @@ package dataport
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 
@@ -16,7 +17,7 @@ import (
 // Options configures an Allocator.
 type Options struct {
 	BindHost      string // local address to bind, e.g. 0.0.0.0
-	AdvertiseHost string // address peers should dial
+	AdvertiseHost string // fixed address peers must dial; empty = chosen per hop
 	MinPort       int    // 0,0 means OS ephemeral ports
 	MaxPort       int
 }
@@ -41,9 +42,6 @@ type Lease struct {
 func New(opts Options) (*Allocator, error) {
 	if opts.BindHost == "" {
 		opts.BindHost = "0.0.0.0"
-	}
-	if opts.AdvertiseHost == "" {
-		opts.AdvertiseHost = "127.0.0.1"
 	}
 	if err := config.ValidatePortRange(opts.MinPort, opts.MaxPort); err != nil {
 		return nil, err
@@ -104,6 +102,51 @@ func (a *Allocator) allocate(network string, bind func(port int) (*Lease, error)
 	}
 	return nil, fmt.Errorf("no free %s data ports in range %d-%d", network, a.opts.MinPort, a.opts.MaxPort)
 }
+
+// Prefixes lists the addresses (CIDR) that sockets from this allocator are
+// reachable on: every up, non-loopback, non-link-local interface address
+// compatible with the bind host.
+func (a *Allocator) Prefixes() ([]string, error) {
+	bind, err := netip.ParseAddr(a.opts.BindHost)
+	if err != nil {
+		return nil, fmt.Errorf("data bind host %q is not an IP address", a.opts.BindHost)
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue // the interface went away
+		}
+		for _, addr := range addrs {
+			p, err := netip.ParsePrefix(addr.String())
+			if err == nil && usable(bind, p.Addr()) {
+				out = append(out, p.String())
+			}
+		}
+	}
+	return out, nil
+}
+
+func usable(bind, ip netip.Addr) bool {
+	switch {
+	case ip.IsLoopback() || ip.IsLinkLocalUnicast():
+		return false
+	case !bind.IsUnspecified():
+		return ip == bind
+	default:
+		return bind.Is6() || ip.Is4() // 0.0.0.0 accepts IPv4 only
+	}
+}
+
+// AdvertiseHost is the configured override, or empty.
+func (a *Allocator) AdvertiseHost() string { return a.opts.AdvertiseHost }
 
 // Endpoint returns the advertised host and port.
 func (l *Lease) Endpoint() (string, uint32) { return l.AdvertiseHost, uint32(l.Port) }

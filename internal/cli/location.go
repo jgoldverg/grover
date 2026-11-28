@@ -45,6 +45,24 @@ func parseLocation(raw string) (location, error) {
 	return loc, nil
 }
 
+// parseLocations parses "<source>... <destination-dir>".
+func parseLocations(args []string) (srcs []location, dst location, err error) {
+	for _, raw := range args[:len(args)-1] {
+		l, err := parseLocation(raw)
+		if err != nil {
+			return nil, dst, err
+		}
+		srcs = append(srcs, l)
+	}
+	if dst, err = parseLocation(args[len(args)-1]); err != nil {
+		return nil, dst, err
+	}
+	if transfer.IsSynthetic(dst.Path) {
+		return nil, dst, fmt.Errorf("destination must be a directory path, not %s", dst.Path)
+	}
+	return srcs, dst, nil
+}
+
 func (l location) String() string {
 	if l.Node == "" {
 		return l.Path

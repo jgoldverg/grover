@@ -22,10 +22,19 @@ There are two layers, kept strictly apart:
 
 The CLI orchestrates across nodes (`internal/orchestrate`) and moves no data.
 
+## Routes and sessions
+
+A route is a two-way path: ends `a` and `b`, relays in order, and optionally the
+only end that can dial. `orchestrate.RouteSpec` turns a route plus a direction and
+protocol into a one-way `Spec` (reversing the relays, and choosing connect-from
+when the receiver must dial). `orchestrate.Acquire` returns an idle session
+matching that spec, or opens one. It probes the session first and replaces it if
+its far end is gone. Sessions whose receiver dials are not probed.
+
 ## Preparing a session
 
 `orchestrate.Prepare` creates everything a session needs and records it on the
-route's **source** node. If any step fails, the steps already done are rolled back.
+**sending** node. If any step fails, the steps already done are rolled back.
 
 **connect-from source** (the source dials):
 
@@ -47,10 +56,17 @@ data:  source ──dial──> relay1 ──> relay2 ──> D
 data:  D ──dial──> relayN ──> … ──> S;  bytes then flow S -> D on those connections
 ```
 
+Each "next" above is an address resolved for that hop (`orchestrate/address.go`):
+the listener's `data_advertise_host` if set, otherwise its address on the
+narrowest subnet shared with the dialer (`NodeControl.GetInfo`). The dialer then
+proves it works with `NodeControl.Probe`, which presents a reserved probe token;
+the endpoint refuses it, showing that a Grover endpoint is really there. Probes
+travel through relays already built, so a ready session has been tested end to end.
+
 Endpoints and forwards have no TTL. They live until `route close`, which deletes
 the session record first (refused while a job is running), then the forwards,
 then the endpoints. Everything is in memory, so a groverd restart drops its
-sessions. Run `route prepare` again afterwards.
+sessions. The next transfer opens new ones.
 
 ## Running a job
 
@@ -137,7 +153,7 @@ The pieces (reliability, congestion, flow, pacing) are separate interfaces in
 - UDP still loses heavily when the first window overruns the receiver (jumbo
   datagrams, large windows). It recovers, but pacing, a startup window, and
   receive-queue backpressure are the next tuning work.
-- UDP with `connect-from destination` is not implemented. Routes reject it.
-- Sessions are not persisted. After a groverd restart, run `route prepare` again.
+- UDP toward a node that must dial (`connect-from destination`) is not implemented.
+- Sessions are not persisted. The next transfer after a groverd restart opens new ones.
 - Control-plane TLS authenticates the server only. Any client that can reach the
   control port can drive the node.

@@ -19,10 +19,12 @@ type nodeFlags struct{ node, route string }
 
 func (n *nodeFlags) register(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&n.node, "node", "n", "", "node to query (profile or host:port; default node if empty)")
-	cmd.Flags().StringVarP(&n.route, "route", "r", "", "query the source node of this route")
+	cmd.Flags().StringVarP(&n.route, "route", "r", "", "query both ends of this route")
 }
 
-func (n *nodeFlags) conn(ctx context.Context, a *app) (*client.Conn, error) {
+// conns returns the nodes to ask: both ends of --route, else --node.
+func (n *nodeFlags) conns(ctx context.Context, a *app) ([]*client.Conn, error) {
+	names := []string{n.node}
 	if n.route != "" {
 		if n.node != "" {
 			return nil, errorf("use --node or --route, not both")
@@ -31,9 +33,39 @@ func (n *nodeFlags) conn(ctx context.Context, a *app) (*client.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		return a.conn(ctx, r.Source)
+		names = []string{r.A, r.B}
 	}
-	return a.conn(ctx, n.node)
+	var out []*client.Conn
+	for _, name := range names {
+		c, err := a.conn(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+// connFor returns the node to ask about one job. With --route that is whichever
+// end sent it.
+func (n *nodeFlags) connFor(ctx context.Context, a *app, jobID string) (*client.Conn, error) {
+	conns, err := n.conns(ctx, a)
+	if err != nil || len(conns) == 1 {
+		return first(conns), err
+	}
+	for _, c := range conns {
+		if j, err := c.Transfers.GetJob(ctx, &pb.GetJobRequest{JobId: jobID}); err == nil && j.Role == pb.EndpointRole_ENDPOINT_ROLE_SOURCE {
+			return c, nil
+		}
+	}
+	return nil, errorf("no job %s was sent from either end of route %s", jobID, n.route)
+}
+
+func first(conns []*client.Conn) *client.Conn {
+	if len(conns) == 0 {
+		return nil
+	}
+	return conns[0]
 }
 
 func jobCommand(a *app) *cobra.Command {
@@ -50,20 +82,24 @@ destination node also answers "job get" for the same id with its receive-side vi
 func jobList(a *app) *cobra.Command {
 	var n nodeFlags
 	cmd := &cobra.Command{
-		Use: "list", Aliases: []string{"ls"}, Short: "List jobs on a node (source jobs and receives)", Args: cobra.NoArgs,
+		Use: "list", Aliases: []string{"ls"}, Short: "List jobs sent and received by a node", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			c, err := n.conn(cmd.Context(), a)
+			conns, err := n.conns(cmd.Context(), a)
 			if err != nil {
 				return err
 			}
-			list, err := c.Transfers.ListJobs(cmd.Context(), &pb.ListJobsRequest{RouteId: n.route})
-			if err != nil {
-				return err
+			var jobs []*pb.Job
+			for _, c := range conns {
+				list, err := c.Transfers.ListJobs(cmd.Context(), &pb.ListJobsRequest{RouteId: n.route})
+				if err != nil {
+					return err
+				}
+				jobs = append(jobs, list.GetJobs()...)
 			}
 			if a.jsonOut {
-				return printProto(cmd.OutOrStdout(), list)
+				return printProto(cmd.OutOrStdout(), &pb.JobList{Jobs: jobs})
 			}
-			printJobTable(cmd.OutOrStdout(), list.GetJobs())
+			printJobTable(cmd.OutOrStdout(), jobs)
 			return nil
 		},
 	}
@@ -77,7 +113,7 @@ func jobGet(a *app) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "get <job-id>", Short: "Show a job (running and failed files by default)", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, err := n.conn(cmd.Context(), a)
+			c, err := n.connFor(cmd.Context(), a, args[0])
 			if err != nil {
 				return err
 			}
@@ -103,7 +139,7 @@ func jobWatch(a *app) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "watch <job-id>", Short: "Follow a job until it finishes", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, err := n.conn(cmd.Context(), a)
+			c, err := n.connFor(cmd.Context(), a, args[0])
 			if err != nil {
 				return err
 			}
@@ -137,7 +173,7 @@ files that start after the change; files already in flight keep their settings.`
 			if t == (tuning.Tuning{}) {
 				return errorf("no tuning flags given; see --help")
 			}
-			c, err := n.conn(cmd.Context(), a)
+			c, err := n.connFor(cmd.Context(), a, args[0])
 			if err != nil {
 				return err
 			}
@@ -162,7 +198,7 @@ func jobAbort(a *app) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "abort <job-id>", Short: "Abort a running job", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, err := n.conn(cmd.Context(), a)
+			c, err := n.connFor(cmd.Context(), a, args[0])
 			if err != nil {
 				return err
 			}
@@ -210,6 +246,21 @@ func (h *historyFlags) register(cmd *cobra.Command) {
 	cmd.Flags().BoolVar(&h.dest, "dest", false, "read the destination-side log instead of the source-side one")
 }
 
+// connFor returns the node holding the log for one job and role. Logs outlive
+// the in-memory job, so with --route both ends are asked for the log itself.
+func (h *historyFlags) connFor(ctx context.Context, a *app, jobID string) (*client.Conn, error) {
+	conns, err := h.conns(ctx, a)
+	if err != nil || len(conns) == 1 {
+		return first(conns), err
+	}
+	for _, c := range conns {
+		if _, err := c.History.GetHistory(ctx, &pb.HistoryRef{JobId: jobID, Role: h.role()}); err == nil {
+			return c, nil
+		}
+	}
+	return nil, errorf("no log for job %s on either end of route %s", jobID, h.route)
+}
+
 func (h *historyFlags) role() pb.EndpointRole {
 	if h.dest {
 		return pb.EndpointRole_ENDPOINT_ROLE_DESTINATION
@@ -224,7 +275,7 @@ func historyList(a *app) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "list", Aliases: []string{"ls"}, Short: "List logged jobs, newest first", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			c, err := n.conn(cmd.Context(), a)
+			conns, err := n.conns(cmd.Context(), a)
 			if err != nil {
 				return err
 			}
@@ -232,9 +283,13 @@ func historyList(a *app) *cobra.Command {
 			if since > 0 {
 				req.SinceUnixNano = time.Now().Add(-since).UnixNano()
 			}
-			list, err := c.History.ListHistory(cmd.Context(), req)
-			if err != nil {
-				return err
+			list := &pb.HistoryList{}
+			for _, c := range conns {
+				part, err := c.History.ListHistory(cmd.Context(), req)
+				if err != nil {
+					return err
+				}
+				list.Jobs = append(list.Jobs, part.GetJobs()...)
 			}
 			if a.jsonOut {
 				return printProto(cmd.OutOrStdout(), list)
@@ -264,7 +319,7 @@ func historyGet(a *app) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "get <job-id>", Short: "Show a logged job's summary, manifest, and final state", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, err := h.conn(cmd.Context(), a)
+			c, err := h.connFor(cmd.Context(), a, args[0])
 			if err != nil {
 				return err
 			}
@@ -298,7 +353,7 @@ func historySnapshots(a *app) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "snapshots <job-id>", Short: "Print per-second snapshots (use --json for full records)", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, err := h.conn(cmd.Context(), a)
+			c, err := h.connFor(cmd.Context(), a, args[0])
 			if err != nil {
 				return err
 			}
@@ -329,7 +384,7 @@ func historyEnergy(a *app) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "energy <job-id>", Short: "Print the job's raw energy.csv", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, err := h.conn(cmd.Context(), a)
+			c, err := h.connFor(cmd.Context(), a, args[0])
 			if err != nil {
 				return err
 			}

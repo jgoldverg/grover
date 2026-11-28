@@ -289,6 +289,26 @@ func TestDestinationErrorsAreReported(t *testing.T) {
 	}
 }
 
+func TestProbe(t *testing.T) {
+	ctx := context.Background()
+	for _, proto := range []pb.DataProtocol{pb.DataProtocol_DATA_PROTOCOL_TCP, pb.DataProtocol_DATA_PROTOCOL_UDP} {
+		m := newTestManager(t, nil)
+		ep, err := m.PrepareEndpoint(&pb.PrepareEndpointRequest{Role: pb.EndpointRole_ENDPOINT_ROLE_DESTINATION, Protocol: proto})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Probe(ctx, proto, ep.Data); err != nil {
+			t.Errorf("%s: live endpoint: %v", proto, err)
+		}
+		if err := m.CloseEndpoint(ep.EndpointId); err != nil {
+			t.Fatal(err)
+		}
+		if err := Probe(ctx, proto, ep.Data); err == nil {
+			t.Errorf("%s: closed endpoint should not answer", proto)
+		}
+	}
+}
+
 func TestTuneJobValidates(t *testing.T) {
 	m := newTestManager(t, nil)
 	j, err := m.StartJob(context.Background(), &pb.StartJobRequest{Sources: []string{SyntheticSource(1<<30, "x")}, Destination: t.TempDir()})

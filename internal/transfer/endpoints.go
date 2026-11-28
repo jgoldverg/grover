@@ -105,7 +105,7 @@ func (m *endpoints) listenDestination(ctx context.Context, ep *endpoint) error {
 		}
 		go acceptLoop(ep.lease.TCP, func(c net.Conn) {
 			if err := serverHandshake(c, ep.pb.Token); err != nil {
-				slog.Warn("tcp data connection rejected", "remote", c.RemoteAddr().String(), "error", err)
+				logRejected(c, err)
 				_ = c.Close()
 				return
 			}
@@ -130,7 +130,7 @@ func (m *endpoints) listenReverse(ep *endpoint) error {
 	ep.pb.Data = &pb.DataEndpoint{Host: host, Port: port}
 	go acceptLoop(lease.TCP, func(c net.Conn) {
 		if err := serverHandshake(c, ep.pb.Token); err != nil {
-			slog.Warn("destination-origin connection rejected", "remote", c.RemoteAddr().String(), "error", err)
+			logRejected(c, err)
 			_ = c.Close()
 			return
 		}

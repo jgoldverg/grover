@@ -45,6 +45,7 @@ func ExpandPath(p string) string {
 // Server is the groverd configuration.
 type Server struct {
 	Port            int    `toml:"port"`
+	ControlHost     string `toml:"control_host"` // empty = all interfaces
 	InsecureControl bool   `toml:"insecure_control"`
 	CertFile        string `toml:"server_certificate_path"`
 	KeyFile         string `toml:"server_key_path"`
@@ -69,17 +70,16 @@ type Server struct {
 func DefaultServer() Server {
 	dir := GroverDir()
 	return Server{
-		Port:              22444,
-		CertFile:          filepath.Join(dir, "certs", "server.crt"),
-		KeyFile:           filepath.Join(dir, "certs", "server.key"),
-		LogLevel:          "info",
-		LogFormat:         "text",
-		DataBindHost:      "0.0.0.0",
-		DataAdvertiseHost: "127.0.0.1",
-		RouteStoreFile:    filepath.Join(dir, "routes.json"),
-		JobLogDir:         filepath.Join(dir, "jobs"),
-		EnergySampleMs:    1000,
-		Tuning:            tuning.Defaults(),
+		Port:           22444,
+		CertFile:       filepath.Join(dir, "certs", "server.crt"),
+		KeyFile:        filepath.Join(dir, "certs", "server.key"),
+		LogLevel:       "info",
+		LogFormat:      "text",
+		DataBindHost:   "0.0.0.0",
+		RouteStoreFile: filepath.Join(dir, "routes.json"),
+		JobLogDir:      filepath.Join(dir, "jobs"),
+		EnergySampleMs: 1000,
+		Tuning:         tuning.Defaults(),
 	}
 }
 
@@ -231,6 +231,16 @@ func (c Client) ProfileNames() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// NameOf returns the profile name for a control address, or the address itself.
+func (c Client) NameOf(addr string) string {
+	for _, name := range c.ProfileNames() {
+		if c.Profiles[name].ServerURL == addr {
+			return name
+		}
+	}
+	return addr
 }
 
 // Node is everything needed to dial one groverd control endpoint.

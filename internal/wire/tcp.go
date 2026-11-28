@@ -46,6 +46,16 @@ func TokenEqual(a, b []byte) bool {
 	return len(a) == TokenLen && subtle.ConstantTimeCompare(a, b) == 1
 }
 
+// ErrBadToken means the listener is a Grover endpoint but refused the token.
+var ErrBadToken = errors.New("data connection rejected: bad token")
+
+// ProbeToken is never issued. Presenting it asks an endpoint to identify itself
+// by refusing it, so reachability can be tested without knowing a real token.
+func ProbeToken() []byte { return make([]byte, TokenLen) }
+
+// IsProbe reports whether a presented token is the probe token.
+func IsProbe(token []byte) bool { return TokenEqual(ProbeToken(), token) }
+
 // WriteHello sends the connection hello.
 func WriteHello(w io.Writer, token []byte) error {
 	if len(token) != TokenLen {
@@ -91,7 +101,7 @@ func ReadHelloStatus(r io.Reader) error {
 		return fmt.Errorf("read hello status: %w", err)
 	}
 	if b[0] != 0 {
-		return errors.New("data connection rejected: bad token")
+		return ErrBadToken
 	}
 	return nil
 }

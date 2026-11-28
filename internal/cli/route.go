@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/jgoldverg/grover/internal/client"
 	"github.com/jgoldverg/grover/internal/orchestrate"
 	"github.com/jgoldverg/grover/internal/pb"
 	"github.com/jgoldverg/grover/internal/routes"
@@ -17,47 +18,46 @@ import (
 func routeCommand(a *app) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "route",
-		Short: "Define routes and prepare/close their sessions",
-		Long: `A route is a named network path: source node, optional relays, destination node,
-protocol, and which side dials (connect-from). Routes are stored on the default node.
+		Short: "Define named paths between nodes",
+		Long: `A route is a named, two-way path between two nodes, optionally through relays.
+Each transfer chooses its direction and protocol. Routes are stored on the
+default node.
 
-"route prepare" materializes a route into a session: it opens the data endpoints
-and relay forwards and records the session on the route's source node. Sessions
-stay up until "route close" (or a groverd restart) and can run many jobs, one at
-a time.`,
+Transfers open what they need on first use and reuse it afterwards. Use
+"route prepare" to do that ahead of time, e.g. before timed runs.`,
 	}
-	cmd.AddCommand(routePut(a), routeList(a), routeGet(a), routeDelete(a), routePrepare(a), routeClose(a), routeStatus(a))
+	cmd.AddCommand(routePut(a), routeList(a), routeStatus(a), routePrepare(a), routeClose(a), routeDelete(a))
 	return cmd
 }
 
 func routePut(a *app) *cobra.Command {
-	var source, destination, protocol, connectFrom string
-	var via []string
+	var between, via []string
+	var dialer string
 	cmd := &cobra.Command{
 		Use:   "put <name>",
 		Short: "Create or replace a route",
-		Example: `  grover route put uc-tacc --source uc --destination tacc
-  grover route put edu-in --source uc --destination edu --connect-from destination
-  grover route put via-relay --source uc --destination tacc --via relay1 --protocol udp`,
+		Example: `  grover route put uc-tacc          --between uc,tacc
+  grover route put uc-tacc-via-dall --between uc,tacc --via dall
+  grover route put uc-edu           --between uc,edu --dialer edu   # edu can only dial out`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if source == "" || destination == "" {
-				return errorf("--source and --destination are required")
+			ends := splitList(between)
+			if len(ends) != 2 {
+				return errorf("--between needs exactly two nodes, e.g. --between uc,tacc")
 			}
 			r := &pb.Route{Name: args[0]}
-			var err error
-			if r.Protocol, err = routes.ParseProtocol(protocol); err != nil {
-				return err
-			}
-			if r.ConnectFrom, err = routes.ParseOrigin(connectFrom); err != nil {
-				return err
-			}
 			// Store addresses, not profile names, so the route works from any CLI.
-			if r.Source, err = a.pool.Addr(source); err != nil {
+			var err error
+			if r.A, err = a.pool.Addr(ends[0]); err != nil {
 				return err
 			}
-			if r.Destination, err = a.pool.Addr(destination); err != nil {
+			if r.B, err = a.pool.Addr(ends[1]); err != nil {
 				return err
+			}
+			if dialer != "" {
+				if r.Dialer, err = a.pool.Addr(dialer); err != nil {
+					return err
+				}
 			}
 			for _, hop := range splitList(via) {
 				addr, err := a.pool.Addr(hop)
@@ -77,15 +77,13 @@ func routePut(a *app) *cobra.Command {
 			if a.jsonOut {
 				return printProto(cmd.OutOrStdout(), saved)
 			}
-			printRoutes(cmd.OutOrStdout(), []*pb.Route{saved})
+			a.printRoutes(cmd.OutOrStdout(), []*pb.Route{saved})
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&source, "source", "", "source node (profile or host:port)")
-	cmd.Flags().StringVar(&destination, "destination", "", "destination node (profile or host:port)")
-	cmd.Flags().StringSliceVar(&via, "via", nil, "relay nodes in order from source to destination (repeat or comma-separate)")
-	cmd.Flags().StringVar(&protocol, "protocol", "tcp", "data protocol: tcp|udp")
-	cmd.Flags().StringVar(&connectFrom, "connect-from", "source", "which side dials data connections: source|destination")
+	cmd.Flags().StringSliceVar(&between, "between", nil, "the two ends, e.g. uc,tacc")
+	cmd.Flags().StringSliceVar(&via, "via", nil, "relays, in order from the first end to the second")
+	cmd.Flags().StringVar(&dialer, "dialer", "", "the end that must open connections, e.g. behind NAT (default: the sender)")
 	return cmd
 }
 
@@ -93,35 +91,14 @@ func routeList(a *app) *cobra.Command {
 	return &cobra.Command{
 		Use: "list", Aliases: []string{"ls"}, Short: "List routes", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			c, err := a.conn(cmd.Context(), "")
-			if err != nil {
-				return err
-			}
-			list, err := c.Routes.ListRoutes(cmd.Context(), &pb.Empty{})
+			list, err := a.routes(cmd.Context())
 			if err != nil {
 				return err
 			}
 			if a.jsonOut {
-				return printProto(cmd.OutOrStdout(), list)
+				return printProto(cmd.OutOrStdout(), &pb.RouteList{Routes: list})
 			}
-			printRoutes(cmd.OutOrStdout(), list.GetRoutes())
-			return nil
-		},
-	}
-}
-
-func routeGet(a *app) *cobra.Command {
-	return &cobra.Command{
-		Use: "get <name>", Short: "Show one route", Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			r, err := a.route(cmd.Context(), args[0])
-			if err != nil {
-				return err
-			}
-			if a.jsonOut {
-				return printProto(cmd.OutOrStdout(), r)
-			}
-			printRoutes(cmd.OutOrStdout(), []*pb.Route{r})
+			a.printRoutes(cmd.OutOrStdout(), list)
 			return nil
 		},
 	}
@@ -129,7 +106,7 @@ func routeGet(a *app) *cobra.Command {
 
 func routeDelete(a *app) *cobra.Command {
 	return &cobra.Command{
-		Use: "delete <name>", Short: "Delete a route definition (sessions are not touched)", Args: cobra.ExactArgs(1),
+		Use: "delete <name>", Short: "Delete a route (close it first; open sessions are not touched)", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := a.conn(cmd.Context(), "")
 			if err != nil {
@@ -145,89 +122,12 @@ func routeDelete(a *app) *cobra.Command {
 }
 
 func routePrepare(a *app) *cobra.Command {
-	var sessionID string
+	var from string
+	var protocols []string
 	var connections uint32
 	cmd := &cobra.Command{
 		Use:   "prepare <route>",
-		Short: "Open endpoints and relay forwards for a route and record a session",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			r, err := a.route(cmd.Context(), args[0])
-			if err != nil {
-				return err
-			}
-			spec := orchestrate.SpecFromRoute(r, sessionID)
-			spec.Connections = connections
-			s, err := orchestrate.Prepare(cmd.Context(), a.pool, spec)
-			if err != nil {
-				return err
-			}
-			if a.jsonOut {
-				return printProto(cmd.OutOrStdout(), s)
-			}
-			printSession(cmd.OutOrStdout(), s)
-			fmt.Fprintf(cmd.OutOrStdout(), "\nrun jobs with: grover transfer --route %s <source-path>... <destination-dir>\n", r.Name)
-			return nil
-		},
-	}
-	cmd.Flags().StringVar(&sessionID, "session-id", "", "session id (default: <route>-<timestamp>)")
-	cmd.Flags().Uint32Var(&connections, "connections", 0, "connect-from=destination: connections the destination keeps open (default 16)")
-	return cmd
-}
-
-func routeClose(a *app) *cobra.Command {
-	var sessionID string
-	cmd := &cobra.Command{
-		Use:   "close <route>",
-		Short: "Close a route's idle sessions (or one with --session-id)",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			r, err := a.route(cmd.Context(), args[0])
-			if err != nil {
-				return err
-			}
-			ids := []string{sessionID}
-			if sessionID == "" {
-				src, err := a.conn(cmd.Context(), r.Source)
-				if err != nil {
-					return err
-				}
-				list, err := src.Sessions.ListSessions(cmd.Context(), &pb.ListSessionsRequest{RouteId: r.Name})
-				if err != nil {
-					return err
-				}
-				ids = nil
-				for _, s := range list.GetSessions() {
-					if s.GetActiveJobId() != "" {
-						fmt.Fprintf(cmd.OutOrStdout(), "skipping %s: running job %s\n", s.SessionId, s.ActiveJobId)
-						continue
-					}
-					ids = append(ids, s.SessionId)
-				}
-				if len(ids) == 0 {
-					fmt.Fprintln(cmd.OutOrStdout(), "no idle sessions to close")
-					return nil
-				}
-			}
-			var errs []error
-			for _, id := range ids {
-				if err := orchestrate.Close(cmd.Context(), a.pool, r.Source, id); err != nil {
-					errs = append(errs, fmt.Errorf("%s: %w", id, err))
-					continue
-				}
-				fmt.Fprintf(cmd.OutOrStdout(), "closed session %s\n", id)
-			}
-			return errors.Join(errs...)
-		},
-	}
-	cmd.Flags().StringVar(&sessionID, "session-id", "", "close only this session")
-	return cmd
-}
-
-func routeStatus(a *app) *cobra.Command {
-	return &cobra.Command{
-		Use:   "status <route>",
-		Short: "Show a route's sessions, per-hop relay stats, and running jobs",
+		Short: "Open a route ahead of time (both directions unless --from is given)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -235,44 +135,128 @@ func routeStatus(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			src, err := a.conn(ctx, r.Source)
-			if err != nil {
-				return err
+			directions := [][2]string{{r.A, r.B}, {r.B, r.A}}
+			if from != "" {
+				addr, err := a.pool.Addr(from)
+				if err != nil {
+					return err
+				}
+				switch addr {
+				case r.A:
+					directions = directions[:1]
+				case r.B:
+					directions = directions[1:]
+				default:
+					return errorf("%s is not an end of route %s (%s)", from, r.Name, a.path(r))
+				}
 			}
-			list, err := src.Sessions.ListSessions(ctx, &pb.ListSessionsRequest{RouteId: r.Name})
-			if err != nil {
-				return err
+			var sessions []*pb.RouteSession
+			for _, name := range splitList(protocols) {
+				protocol, err := routes.ParseProtocol(name)
+				if err != nil {
+					return err
+				}
+				for _, d := range directions {
+					spec, err := orchestrate.RouteSpec(r, d[0], d[1], protocol)
+					if err != nil {
+						return err
+					}
+					spec.Connections = connections
+					s, err := orchestrate.Acquire(ctx, a.pool, spec)
+					if err != nil {
+						return err
+					}
+					sessions = append(sessions, s)
+				}
 			}
 			if a.jsonOut {
-				return printProto(cmd.OutOrStdout(), list)
+				return printProto(cmd.OutOrStdout(), &pb.SessionList{Sessions: sessions})
 			}
-			w := cmd.OutOrStdout()
-			printRoutes(w, []*pb.Route{r})
-			if len(list.GetSessions()) == 0 {
-				fmt.Fprintf(w, "\nno sessions; run: grover route prepare %s\n", r.Name)
-				return nil
+			a.printSessions(cmd.OutOrStdout(), sessions)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&from, "from", "", "only the direction sending from this node")
+	cmd.Flags().StringSliceVar(&protocols, "protocol", []string{"tcp"}, "tcp, udp, or tcp,udp")
+	cmd.Flags().Uint32Var(&connections, "connections", 0, "connections kept open when the receiver dials (default 16)")
+	return cmd
+}
+
+func routeClose(a *app) *cobra.Command {
+	return &cobra.Command{
+		Use:   "close <route>",
+		Short: "Close everything a route has open and idle",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, w := cmd.Context(), cmd.OutOrStdout()
+			r, err := a.route(ctx, args[0])
+			if err != nil {
+				return err
 			}
-			for _, s := range list.GetSessions() {
-				fmt.Fprintln(w)
-				printSession(w, s)
-				for _, hop := range s.GetHops() {
-					fwLine := "unreachable"
-					if rc, err := a.conn(ctx, hop.Control); err == nil {
-						if fw, err := rc.Relays.GetForward(ctx, &pb.ForwardRef{ForwardId: hop.ForwardId}); err == nil {
-							st := fw.GetStats()
-							fwLine = fmt.Sprintf("%s  in %s  out %s  conns %d  errors %d  avg %s", stateName(fw.State),
-								formatBytes(st.GetBytesIn()), formatBytes(st.GetBytesOut()), st.GetActiveConnections(), st.GetErrors(), formatRate(st.GetAverageBps()))
-						} else {
-							fwLine = err.Error()
-						}
-					}
-					fmt.Fprintf(w, "  hop %d %s: %s\n", hop.Index, hop.Control, fwLine)
+			sessions, err := a.sessions(ctx, r)
+			if err != nil {
+				return err
+			}
+			closed := 0
+			var errs []error
+			for _, s := range sessions {
+				if s.GetActiveJobId() != "" {
+					fmt.Fprintf(w, "still running: %s %s (job %s)\n", a.direction(s), protoName(s.Protocol), s.ActiveJobId)
+					continue
 				}
-				if id := s.GetActiveJobId(); id != "" {
-					if j, err := src.Transfers.GetJob(ctx, &pb.GetJobRequest{JobId: id}); err == nil {
-						fmt.Fprintf(w, "  job %s: %s\n", id, progressLine(j))
-					}
+				if err := orchestrate.Close(ctx, a.pool, s.SourceControl, s.SessionId); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", s.SessionId, err))
+					continue
 				}
+				closed++
+			}
+			fmt.Fprintf(w, "closed %d sessions of route %s\n", closed, r.Name)
+			return errors.Join(errs...)
+		},
+	}
+}
+
+func routeStatus(a *app) *cobra.Command {
+	return &cobra.Command{
+		Use:   "status [route]",
+		Short: "Show what is open on a route (all routes if none is named)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, w := cmd.Context(), cmd.OutOrStdout()
+			var list []*pb.Route
+			if len(args) == 1 {
+				r, err := a.route(ctx, args[0])
+				if err != nil {
+					return err
+				}
+				list = []*pb.Route{r}
+			} else {
+				var err error
+				if list, err = a.routes(ctx); err != nil {
+					return err
+				}
+			}
+			var all []*pb.RouteSession
+			for i, r := range list {
+				sessions, err := a.sessions(ctx, r)
+				if err != nil {
+					return err
+				}
+				all = append(all, sessions...)
+				if a.jsonOut {
+					continue
+				}
+				if i > 0 {
+					fmt.Fprintln(w)
+				}
+				fmt.Fprintf(w, "%s: %s\n", r.Name, a.path(r))
+				a.printSessions(w, sessions)
+				if len(args) == 1 {
+					a.printDetail(ctx, w, sessions)
+				}
+			}
+			if a.jsonOut {
+				return printProto(w, &pb.SessionList{Sessions: all})
 			}
 			return nil
 		},
@@ -292,34 +276,146 @@ func (a *app) route(ctx context.Context, name string) (*pb.Route, error) {
 	return r, nil
 }
 
-func printRoutes(w io.Writer, rs []*pb.Route) {
+func (a *app) routes(ctx context.Context) ([]*pb.Route, error) {
+	c, err := a.conn(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	list, err := c.Routes.ListRoutes(ctx, &pb.Empty{})
+	return list.GetRoutes(), err
+}
+
+// sessions lists a route's sessions in both directions. Each lives on the node
+// that sends.
+func (a *app) sessions(ctx context.Context, r *pb.Route) ([]*pb.RouteSession, error) {
+	var out []*pb.RouteSession
+	for _, end := range []string{r.A, r.B} {
+		c, err := a.conn(ctx, end)
+		if err != nil {
+			return nil, err
+		}
+		list, err := c.Sessions.ListSessions(ctx, &pb.ListSessionsRequest{RouteId: r.Name})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, list.GetSessions()...)
+	}
+	return out, nil
+}
+
+// onRoute resolves a transfer over a route: the sending node and the path.
+func (a *app) onRoute(ctx context.Context, name string, srcs []location, dst location, protocol string) (*client.Conn, orchestrate.Spec, error) {
+	var spec orchestrate.Spec
+	p, err := routes.ParseProtocol(protocol)
+	if err != nil {
+		return nil, spec, err
+	}
+	r, err := a.route(ctx, name)
+	if err != nil {
+		return nil, spec, err
+	}
+	src, dstAddr, err := a.ends(ctx, srcs, dst)
+	if err != nil {
+		return nil, spec, err
+	}
+	if (src.Node.Addr != r.A || dstAddr != r.B) && (src.Node.Addr != r.B || dstAddr != r.A) {
+		return nil, spec, errorf("route %s is %s, but this transfer is %s -> %s", r.Name, a.path(r), a.cfg.NameOf(src.Node.Addr), a.cfg.NameOf(dstAddr))
+	}
+	spec, err = orchestrate.RouteSpec(r, src.Node.Addr, dstAddr, p)
+	return src, spec, err
+}
+
+// ends resolves transfer locations to the sending node and receiving address.
+func (a *app) ends(ctx context.Context, srcs []location, dst location) (*client.Conn, string, error) {
+	for _, s := range srcs[1:] {
+		if s.Node != srcs[0].Node {
+			return nil, "", errorf("all sources must be on one node (got %q and %q)", srcs[0].Node, s.Node)
+		}
+	}
+	dstAddr, err := a.pool.Addr(dst.Node)
+	if err != nil {
+		return nil, "", err
+	}
+	src, err := a.conn(ctx, srcs[0].Node)
+	return src, dstAddr, err
+}
+
+// path renders a route as its nodes, e.g. "uc <-> dall <-> tacc".
+func (a *app) path(r *pb.Route) string {
+	names := []string{a.cfg.NameOf(r.A)}
+	for _, hop := range r.Via {
+		names = append(names, a.cfg.NameOf(hop))
+	}
+	return strings.Join(append(names, a.cfg.NameOf(r.B)), " <-> ")
+}
+
+func (a *app) direction(s *pb.RouteSession) string {
+	return a.cfg.NameOf(s.SourceControl) + " -> " + a.cfg.NameOf(s.DestinationControl)
+}
+
+func (a *app) printRoutes(w io.Writer, rs []*pb.Route) {
+	if len(rs) == 0 {
+		fmt.Fprintln(w, "no routes; add one with: grover route put <name> --between <node>,<node>")
+		return
+	}
 	t := table(w)
-	fmt.Fprintln(t, "ROUTE\tSOURCE\tVIA\tDESTINATION\tPROTOCOL\tCONNECT-FROM")
+	fmt.Fprintln(t, "ROUTE\tPATH\tDIALER")
 	for _, r := range rs {
-		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Name, r.Source, dash(strings.Join(r.Via, ",")), r.Destination,
-			routes.ProtocolName(r.Protocol), routes.OriginName(r.ConnectFrom))
+		dialer := "sender"
+		if r.Dialer != "" {
+			dialer = a.cfg.NameOf(r.Dialer)
+		}
+		fmt.Fprintf(t, "%s\t%s\t%s\n", r.Name, a.path(r), dialer)
 	}
 	t.Flush()
 }
 
-func printSession(w io.Writer, s *pb.RouteSession) {
-	t := table(w)
-	fmt.Fprintf(t, "session\t%s\n", s.SessionId)
-	fmt.Fprintf(t, "state\t%s\n", stateName(s.State))
-	fmt.Fprintf(t, "protocol\t%s, %s dials\n", routes.ProtocolName(s.Protocol), routes.OriginName(s.ConnectFrom))
-	fmt.Fprintf(t, "source\t%s\n", s.SourceControl)
-	fmt.Fprintf(t, "destination\t%s (data %s)\n", s.DestinationControl, endpointLabel(s.GetDestination().GetData()))
-	if s.ConnectFrom == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION {
-		fmt.Fprintf(t, "source listener\t%s\n", endpointLabel(s.GetSource().GetData()))
-	} else {
-		fmt.Fprintf(t, "source sends to\t%s\n", endpointLabel(s.GetData()))
+func (a *app) printSessions(w io.Writer, sessions []*pb.RouteSession) {
+	if len(sessions) == 0 {
+		fmt.Fprintln(w, "  nothing open (the first transfer opens it)")
+		return
 	}
-	if s.ActiveJobId != "" {
-		fmt.Fprintf(t, "active job\t%s\n", s.ActiveJobId)
+	t := table(w)
+	for _, s := range sessions {
+		job := ""
+		if s.ActiveJobId != "" {
+			job = "job " + s.ActiveJobId
+		}
+		fmt.Fprintf(t, "  %s\t%s\t%s\t%s\n", a.direction(s), protoName(s.Protocol), stateName(s.State), job)
 	}
 	t.Flush()
-	for _, h := range s.GetHops() {
-		fmt.Fprintf(w, "  hop %d %s: %s -> %s\n", h.Index, h.Control, endpointLabel(h.Ingress), endpointLabel(h.Egress))
+}
+
+// printDetail shows the data addresses, relay counters, and running job of
+// each session.
+func (a *app) printDetail(ctx context.Context, w io.Writer, sessions []*pb.RouteSession) {
+	for _, s := range sessions {
+		fmt.Fprintf(w, "\n%s %s (%s)\n", a.direction(s), protoName(s.Protocol), s.SessionId)
+		if s.ConnectFrom == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION {
+			fmt.Fprintf(w, "  receiver dials %s\n", endpointLabel(s.GetDestination().GetData()))
+		} else {
+			fmt.Fprintf(w, "  sends to %s\n", endpointLabel(s.GetData()))
+		}
+		for _, hop := range s.GetHops() {
+			line := "unreachable"
+			if rc, err := a.conn(ctx, hop.Control); err == nil {
+				if fw, err := rc.Relays.GetForward(ctx, &pb.ForwardRef{ForwardId: hop.ForwardId}); err == nil {
+					st := fw.GetStats()
+					line = fmt.Sprintf("in %s, out %s, %d connections, %d errors", formatBytes(st.GetBytesIn()),
+						formatBytes(st.GetBytesOut()), st.GetActiveConnections(), st.GetErrors())
+				} else {
+					line = err.Error()
+				}
+			}
+			fmt.Fprintf(w, "  %s forwards %s -> %s: %s\n", a.cfg.NameOf(hop.Control), endpointLabel(hop.Ingress), endpointLabel(hop.Egress), line)
+		}
+		if id := s.GetActiveJobId(); id != "" {
+			if src, err := a.conn(ctx, s.SourceControl); err == nil {
+				if j, err := src.Transfers.GetJob(ctx, &pb.GetJobRequest{JobId: id}); err == nil {
+					fmt.Fprintf(w, "  job %s: %s\n", id, progressLine(j))
+				}
+			}
+		}
 	}
 }
 

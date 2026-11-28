@@ -1,0 +1,31 @@
+{
+  "vm": {
+    "cores": 32,
+    "min_cores": 16,
+    "ram_gb": 128,
+    "min_ram_gb": 64,
+    "disk_gb": 500,
+    "image": "default_ubuntu_24",
+    "nic_model": "NIC_Basic"
+  },
+  "lease_hours": 168,
+  "start_delay_hours": 1.1,
+  "window_scan": {
+    "count": 8,
+    "step_hours": 3
+  },
+  "region_candidates": {
+    "grover-a": [
+      "LOSA"
+    ],
+    "grover-relay": [
+      "DALL",
+      "SALT",
+      "KANS",
+      "UTAH"
+    ],
+    "grover-b": [
+      "NEWY"
+    ]
+  }
+}

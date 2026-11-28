@@ -593,6 +593,112 @@ func (x *Stats) GetAverageBps() float64 {
 	return 0
 }
 
+type NodeInfo struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Configured override; when set it is the only address peers may dial.
+	DataAdvertiseHost string `protobuf:"bytes,1,opt,name=data_advertise_host,json=dataAdvertiseHost,proto3" json:"data_advertise_host,omitempty"`
+	// Addresses data sockets are reachable on, as CIDR (e.g. 192.168.100.1/30).
+	DataPrefixes  []string `protobuf:"bytes,2,rep,name=data_prefixes,json=dataPrefixes,proto3" json:"data_prefixes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeInfo) Reset() {
+	*x = NodeInfo{}
+	mi := &file_grover_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeInfo) ProtoMessage() {}
+
+func (x *NodeInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_grover_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeInfo.ProtoReflect.Descriptor instead.
+func (*NodeInfo) Descriptor() ([]byte, []int) {
+	return file_grover_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *NodeInfo) GetDataAdvertiseHost() string {
+	if x != nil {
+		return x.DataAdvertiseHost
+	}
+	return ""
+}
+
+func (x *NodeInfo) GetDataPrefixes() []string {
+	if x != nil {
+		return x.DataPrefixes
+	}
+	return nil
+}
+
+type ProbeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Protocol      DataProtocol           `protobuf:"varint,1,opt,name=protocol,proto3,enum=grover.v1.DataProtocol" json:"protocol,omitempty"`
+	Target        *DataEndpoint          `protobuf:"bytes,2,opt,name=target,proto3" json:"target,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ProbeRequest) Reset() {
+	*x = ProbeRequest{}
+	mi := &file_grover_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProbeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProbeRequest) ProtoMessage() {}
+
+func (x *ProbeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_grover_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProbeRequest.ProtoReflect.Descriptor instead.
+func (*ProbeRequest) Descriptor() ([]byte, []int) {
+	return file_grover_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ProbeRequest) GetProtocol() DataProtocol {
+	if x != nil {
+		return x.Protocol
+	}
+	return DataProtocol_DATA_PROTOCOL_UNSPECIFIED
+}
+
+func (x *ProbeRequest) GetTarget() *DataEndpoint {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
 type Forward struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	ForwardId         string                 `protobuf:"bytes,1,opt,name=forward_id,json=forwardId,proto3" json:"forward_id,omitempty"`
@@ -612,7 +718,7 @@ type Forward struct {
 
 func (x *Forward) Reset() {
 	*x = Forward{}
-	mi := &file_grover_proto_msgTypes[4]
+	mi := &file_grover_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -624,7 +730,7 @@ func (x *Forward) String() string {
 func (*Forward) ProtoMessage() {}
 
 func (x *Forward) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[4]
+	mi := &file_grover_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -637,7 +743,7 @@ func (x *Forward) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Forward.ProtoReflect.Descriptor instead.
 func (*Forward) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{4}
+	return file_grover_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Forward) GetForwardId() string {
@@ -730,7 +836,7 @@ type CreateForwardRequest struct {
 
 func (x *CreateForwardRequest) Reset() {
 	*x = CreateForwardRequest{}
-	mi := &file_grover_proto_msgTypes[5]
+	mi := &file_grover_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -742,7 +848,7 @@ func (x *CreateForwardRequest) String() string {
 func (*CreateForwardRequest) ProtoMessage() {}
 
 func (x *CreateForwardRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[5]
+	mi := &file_grover_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -755,7 +861,7 @@ func (x *CreateForwardRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateForwardRequest.ProtoReflect.Descriptor instead.
 func (*CreateForwardRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{5}
+	return file_grover_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *CreateForwardRequest) GetRouteId() string {
@@ -802,7 +908,7 @@ type ForwardRef struct {
 
 func (x *ForwardRef) Reset() {
 	*x = ForwardRef{}
-	mi := &file_grover_proto_msgTypes[6]
+	mi := &file_grover_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -814,7 +920,7 @@ func (x *ForwardRef) String() string {
 func (*ForwardRef) ProtoMessage() {}
 
 func (x *ForwardRef) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[6]
+	mi := &file_grover_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -827,7 +933,7 @@ func (x *ForwardRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForwardRef.ProtoReflect.Descriptor instead.
 func (*ForwardRef) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{6}
+	return file_grover_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ForwardRef) GetForwardId() string {
@@ -847,7 +953,7 @@ type ListForwardsRequest struct {
 
 func (x *ListForwardsRequest) Reset() {
 	*x = ListForwardsRequest{}
-	mi := &file_grover_proto_msgTypes[7]
+	mi := &file_grover_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -859,7 +965,7 @@ func (x *ListForwardsRequest) String() string {
 func (*ListForwardsRequest) ProtoMessage() {}
 
 func (x *ListForwardsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[7]
+	mi := &file_grover_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -872,7 +978,7 @@ func (x *ListForwardsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListForwardsRequest.ProtoReflect.Descriptor instead.
 func (*ListForwardsRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{7}
+	return file_grover_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ListForwardsRequest) GetRouteId() string {
@@ -898,7 +1004,7 @@ type ForwardList struct {
 
 func (x *ForwardList) Reset() {
 	*x = ForwardList{}
-	mi := &file_grover_proto_msgTypes[8]
+	mi := &file_grover_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -910,7 +1016,7 @@ func (x *ForwardList) String() string {
 func (*ForwardList) ProtoMessage() {}
 
 func (x *ForwardList) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[8]
+	mi := &file_grover_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -923,7 +1029,7 @@ func (x *ForwardList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForwardList.ProtoReflect.Descriptor instead.
 func (*ForwardList) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{8}
+	return file_grover_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ForwardList) GetForwards() []*Forward {
@@ -933,25 +1039,26 @@ func (x *ForwardList) GetForwards() []*Forward {
 	return nil
 }
 
-// Route is a named network path. source/destination/via are groverd control
-// addresses (host:port). Routes never carry file paths.
+// Route is a named, two-way network path between nodes a and b. Addresses are
+// groverd control addresses. Direction and protocol belong to each transfer.
 type Route struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	Name              string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Source            string                 `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
-	Destination       string                 `protobuf:"bytes,3,opt,name=destination,proto3" json:"destination,omitempty"`
-	Via               []string               `protobuf:"bytes,4,rep,name=via,proto3" json:"via,omitempty"` // ordered from source toward destination
-	Protocol          DataProtocol           `protobuf:"varint,5,opt,name=protocol,proto3,enum=grover.v1.DataProtocol" json:"protocol,omitempty"`
-	ConnectFrom       ConnectionOrigin       `protobuf:"varint,6,opt,name=connect_from,json=connectFrom,proto3,enum=grover.v1.ConnectionOrigin" json:"connect_from,omitempty"`
-	CreatedAtUnixNano int64                  `protobuf:"varint,7,opt,name=created_at_unix_nano,json=createdAtUnixNano,proto3" json:"created_at_unix_nano,omitempty"`
-	UpdatedAtUnixNano int64                  `protobuf:"varint,8,opt,name=updated_at_unix_nano,json=updatedAtUnixNano,proto3" json:"updated_at_unix_nano,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	A     string                 `protobuf:"bytes,2,opt,name=a,proto3" json:"a,omitempty"`
+	B     string                 `protobuf:"bytes,3,opt,name=b,proto3" json:"b,omitempty"`
+	Via   []string               `protobuf:"bytes,4,rep,name=via,proto3" json:"via,omitempty"` // relays, ordered from a to b
+	// The only end that can open connections (a or b), e.g. behind NAT. Empty:
+	// whichever end is sending.
+	Dialer            string `protobuf:"bytes,5,opt,name=dialer,proto3" json:"dialer,omitempty"`
+	CreatedAtUnixNano int64  `protobuf:"varint,6,opt,name=created_at_unix_nano,json=createdAtUnixNano,proto3" json:"created_at_unix_nano,omitempty"`
+	UpdatedAtUnixNano int64  `protobuf:"varint,7,opt,name=updated_at_unix_nano,json=updatedAtUnixNano,proto3" json:"updated_at_unix_nano,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Route) Reset() {
 	*x = Route{}
-	mi := &file_grover_proto_msgTypes[9]
+	mi := &file_grover_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -963,7 +1070,7 @@ func (x *Route) String() string {
 func (*Route) ProtoMessage() {}
 
 func (x *Route) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[9]
+	mi := &file_grover_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -976,7 +1083,7 @@ func (x *Route) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Route.ProtoReflect.Descriptor instead.
 func (*Route) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{9}
+	return file_grover_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *Route) GetName() string {
@@ -986,16 +1093,16 @@ func (x *Route) GetName() string {
 	return ""
 }
 
-func (x *Route) GetSource() string {
+func (x *Route) GetA() string {
 	if x != nil {
-		return x.Source
+		return x.A
 	}
 	return ""
 }
 
-func (x *Route) GetDestination() string {
+func (x *Route) GetB() string {
 	if x != nil {
-		return x.Destination
+		return x.B
 	}
 	return ""
 }
@@ -1007,18 +1114,11 @@ func (x *Route) GetVia() []string {
 	return nil
 }
 
-func (x *Route) GetProtocol() DataProtocol {
+func (x *Route) GetDialer() string {
 	if x != nil {
-		return x.Protocol
+		return x.Dialer
 	}
-	return DataProtocol_DATA_PROTOCOL_UNSPECIFIED
-}
-
-func (x *Route) GetConnectFrom() ConnectionOrigin {
-	if x != nil {
-		return x.ConnectFrom
-	}
-	return ConnectionOrigin_CONNECTION_ORIGIN_UNSPECIFIED
+	return ""
 }
 
 func (x *Route) GetCreatedAtUnixNano() int64 {
@@ -1044,7 +1144,7 @@ type RouteRef struct {
 
 func (x *RouteRef) Reset() {
 	*x = RouteRef{}
-	mi := &file_grover_proto_msgTypes[10]
+	mi := &file_grover_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1056,7 +1156,7 @@ func (x *RouteRef) String() string {
 func (*RouteRef) ProtoMessage() {}
 
 func (x *RouteRef) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[10]
+	mi := &file_grover_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1069,7 +1169,7 @@ func (x *RouteRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteRef.ProtoReflect.Descriptor instead.
 func (*RouteRef) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{10}
+	return file_grover_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *RouteRef) GetName() string {
@@ -1088,7 +1188,7 @@ type RouteList struct {
 
 func (x *RouteList) Reset() {
 	*x = RouteList{}
-	mi := &file_grover_proto_msgTypes[11]
+	mi := &file_grover_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1100,7 +1200,7 @@ func (x *RouteList) String() string {
 func (*RouteList) ProtoMessage() {}
 
 func (x *RouteList) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[11]
+	mi := &file_grover_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1113,7 +1213,7 @@ func (x *RouteList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteList.ProtoReflect.Descriptor instead.
 func (*RouteList) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{11}
+	return file_grover_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *RouteList) GetRoutes() []*Route {
@@ -1147,7 +1247,7 @@ type TransferEndpoint struct {
 
 func (x *TransferEndpoint) Reset() {
 	*x = TransferEndpoint{}
-	mi := &file_grover_proto_msgTypes[12]
+	mi := &file_grover_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1159,7 +1259,7 @@ func (x *TransferEndpoint) String() string {
 func (*TransferEndpoint) ProtoMessage() {}
 
 func (x *TransferEndpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[12]
+	mi := &file_grover_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1172,7 +1272,7 @@ func (x *TransferEndpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransferEndpoint.ProtoReflect.Descriptor instead.
 func (*TransferEndpoint) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{12}
+	return file_grover_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *TransferEndpoint) GetEndpointId() string {
@@ -1251,7 +1351,7 @@ type Hop struct {
 
 func (x *Hop) Reset() {
 	*x = Hop{}
-	mi := &file_grover_proto_msgTypes[13]
+	mi := &file_grover_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1263,7 +1363,7 @@ func (x *Hop) String() string {
 func (*Hop) ProtoMessage() {}
 
 func (x *Hop) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[13]
+	mi := &file_grover_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1276,7 +1376,7 @@ func (x *Hop) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Hop.ProtoReflect.Descriptor instead.
 func (*Hop) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{13}
+	return file_grover_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *Hop) GetIndex() uint32 {
@@ -1338,7 +1438,7 @@ type RouteSession struct {
 
 func (x *RouteSession) Reset() {
 	*x = RouteSession{}
-	mi := &file_grover_proto_msgTypes[14]
+	mi := &file_grover_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1350,7 +1450,7 @@ func (x *RouteSession) String() string {
 func (*RouteSession) ProtoMessage() {}
 
 func (x *RouteSession) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[14]
+	mi := &file_grover_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1363,7 +1463,7 @@ func (x *RouteSession) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteSession.ProtoReflect.Descriptor instead.
 func (*RouteSession) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{14}
+	return file_grover_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *RouteSession) GetSessionId() string {
@@ -1466,7 +1566,7 @@ type SessionRef struct {
 
 func (x *SessionRef) Reset() {
 	*x = SessionRef{}
-	mi := &file_grover_proto_msgTypes[15]
+	mi := &file_grover_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1478,7 +1578,7 @@ func (x *SessionRef) String() string {
 func (*SessionRef) ProtoMessage() {}
 
 func (x *SessionRef) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[15]
+	mi := &file_grover_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1491,7 +1591,7 @@ func (x *SessionRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionRef.ProtoReflect.Descriptor instead.
 func (*SessionRef) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{15}
+	return file_grover_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *SessionRef) GetSessionId() string {
@@ -1510,7 +1610,7 @@ type ListSessionsRequest struct {
 
 func (x *ListSessionsRequest) Reset() {
 	*x = ListSessionsRequest{}
-	mi := &file_grover_proto_msgTypes[16]
+	mi := &file_grover_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1522,7 +1622,7 @@ func (x *ListSessionsRequest) String() string {
 func (*ListSessionsRequest) ProtoMessage() {}
 
 func (x *ListSessionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[16]
+	mi := &file_grover_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1535,7 +1635,7 @@ func (x *ListSessionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSessionsRequest.ProtoReflect.Descriptor instead.
 func (*ListSessionsRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{16}
+	return file_grover_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ListSessionsRequest) GetRouteId() string {
@@ -1554,7 +1654,7 @@ type SessionList struct {
 
 func (x *SessionList) Reset() {
 	*x = SessionList{}
-	mi := &file_grover_proto_msgTypes[17]
+	mi := &file_grover_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1566,7 +1666,7 @@ func (x *SessionList) String() string {
 func (*SessionList) ProtoMessage() {}
 
 func (x *SessionList) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[17]
+	mi := &file_grover_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1579,7 +1679,7 @@ func (x *SessionList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionList.ProtoReflect.Descriptor instead.
 func (*SessionList) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{17}
+	return file_grover_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *SessionList) GetSessions() []*RouteSession {
@@ -1607,7 +1707,7 @@ type PrepareEndpointRequest struct {
 
 func (x *PrepareEndpointRequest) Reset() {
 	*x = PrepareEndpointRequest{}
-	mi := &file_grover_proto_msgTypes[18]
+	mi := &file_grover_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1619,7 +1719,7 @@ func (x *PrepareEndpointRequest) String() string {
 func (*PrepareEndpointRequest) ProtoMessage() {}
 
 func (x *PrepareEndpointRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[18]
+	mi := &file_grover_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1632,7 +1732,7 @@ func (x *PrepareEndpointRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareEndpointRequest.ProtoReflect.Descriptor instead.
 func (*PrepareEndpointRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{18}
+	return file_grover_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *PrepareEndpointRequest) GetSessionId() string {
@@ -1700,7 +1800,7 @@ type EndpointRef struct {
 
 func (x *EndpointRef) Reset() {
 	*x = EndpointRef{}
-	mi := &file_grover_proto_msgTypes[19]
+	mi := &file_grover_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1712,7 +1812,7 @@ func (x *EndpointRef) String() string {
 func (*EndpointRef) ProtoMessage() {}
 
 func (x *EndpointRef) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[19]
+	mi := &file_grover_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1725,7 +1825,7 @@ func (x *EndpointRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndpointRef.ProtoReflect.Descriptor instead.
 func (*EndpointRef) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{19}
+	return file_grover_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *EndpointRef) GetEndpointId() string {
@@ -1750,7 +1850,7 @@ type StreamState struct {
 
 func (x *StreamState) Reset() {
 	*x = StreamState{}
-	mi := &file_grover_proto_msgTypes[20]
+	mi := &file_grover_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1762,7 +1862,7 @@ func (x *StreamState) String() string {
 func (*StreamState) ProtoMessage() {}
 
 func (x *StreamState) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[20]
+	mi := &file_grover_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1775,7 +1875,7 @@ func (x *StreamState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamState.ProtoReflect.Descriptor instead.
 func (*StreamState) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{20}
+	return file_grover_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *StreamState) GetStreamId() uint32 {
@@ -1842,7 +1942,7 @@ type FileState struct {
 
 func (x *FileState) Reset() {
 	*x = FileState{}
-	mi := &file_grover_proto_msgTypes[21]
+	mi := &file_grover_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1854,7 +1954,7 @@ func (x *FileState) String() string {
 func (*FileState) ProtoMessage() {}
 
 func (x *FileState) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[21]
+	mi := &file_grover_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1867,7 +1967,7 @@ func (x *FileState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FileState.ProtoReflect.Descriptor instead.
 func (*FileState) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{21}
+	return file_grover_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *FileState) GetSourcePath() string {
@@ -1957,7 +2057,7 @@ type Job struct {
 
 func (x *Job) Reset() {
 	*x = Job{}
-	mi := &file_grover_proto_msgTypes[22]
+	mi := &file_grover_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1969,7 +2069,7 @@ func (x *Job) String() string {
 func (*Job) ProtoMessage() {}
 
 func (x *Job) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[22]
+	mi := &file_grover_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1982,7 +2082,7 @@ func (x *Job) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Job.ProtoReflect.Descriptor instead.
 func (*Job) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{22}
+	return file_grover_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *Job) GetJobId() string {
@@ -2194,7 +2294,7 @@ type StartJobRequest struct {
 
 func (x *StartJobRequest) Reset() {
 	*x = StartJobRequest{}
-	mi := &file_grover_proto_msgTypes[23]
+	mi := &file_grover_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2206,7 +2306,7 @@ func (x *StartJobRequest) String() string {
 func (*StartJobRequest) ProtoMessage() {}
 
 func (x *StartJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[23]
+	mi := &file_grover_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2219,7 +2319,7 @@ func (x *StartJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartJobRequest.ProtoReflect.Descriptor instead.
 func (*StartJobRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{23}
+	return file_grover_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *StartJobRequest) GetJobId() string {
@@ -2267,7 +2367,7 @@ type GetJobRequest struct {
 
 func (x *GetJobRequest) Reset() {
 	*x = GetJobRequest{}
-	mi := &file_grover_proto_msgTypes[24]
+	mi := &file_grover_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2279,7 +2379,7 @@ func (x *GetJobRequest) String() string {
 func (*GetJobRequest) ProtoMessage() {}
 
 func (x *GetJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[24]
+	mi := &file_grover_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2292,7 +2392,7 @@ func (x *GetJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetJobRequest.ProtoReflect.Descriptor instead.
 func (*GetJobRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{24}
+	return file_grover_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *GetJobRequest) GetJobId() string {
@@ -2318,7 +2418,7 @@ type ListJobsRequest struct {
 
 func (x *ListJobsRequest) Reset() {
 	*x = ListJobsRequest{}
-	mi := &file_grover_proto_msgTypes[25]
+	mi := &file_grover_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2330,7 +2430,7 @@ func (x *ListJobsRequest) String() string {
 func (*ListJobsRequest) ProtoMessage() {}
 
 func (x *ListJobsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[25]
+	mi := &file_grover_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2343,7 +2443,7 @@ func (x *ListJobsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListJobsRequest.ProtoReflect.Descriptor instead.
 func (*ListJobsRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{25}
+	return file_grover_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ListJobsRequest) GetRouteId() string {
@@ -2362,7 +2462,7 @@ type JobList struct {
 
 func (x *JobList) Reset() {
 	*x = JobList{}
-	mi := &file_grover_proto_msgTypes[26]
+	mi := &file_grover_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2374,7 +2474,7 @@ func (x *JobList) String() string {
 func (*JobList) ProtoMessage() {}
 
 func (x *JobList) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[26]
+	mi := &file_grover_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2387,7 +2487,7 @@ func (x *JobList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JobList.ProtoReflect.Descriptor instead.
 func (*JobList) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{26}
+	return file_grover_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *JobList) GetJobs() []*Job {
@@ -2406,7 +2506,7 @@ type JobRef struct {
 
 func (x *JobRef) Reset() {
 	*x = JobRef{}
-	mi := &file_grover_proto_msgTypes[27]
+	mi := &file_grover_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2418,7 +2518,7 @@ func (x *JobRef) String() string {
 func (*JobRef) ProtoMessage() {}
 
 func (x *JobRef) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[27]
+	mi := &file_grover_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2431,7 +2531,7 @@ func (x *JobRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JobRef.ProtoReflect.Descriptor instead.
 func (*JobRef) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{27}
+	return file_grover_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *JobRef) GetJobId() string {
@@ -2451,7 +2551,7 @@ type TuneJobRequest struct {
 
 func (x *TuneJobRequest) Reset() {
 	*x = TuneJobRequest{}
-	mi := &file_grover_proto_msgTypes[28]
+	mi := &file_grover_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2463,7 +2563,7 @@ func (x *TuneJobRequest) String() string {
 func (*TuneJobRequest) ProtoMessage() {}
 
 func (x *TuneJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[28]
+	mi := &file_grover_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2476,7 +2576,7 @@ func (x *TuneJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TuneJobRequest.ProtoReflect.Descriptor instead.
 func (*TuneJobRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{28}
+	return file_grover_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *TuneJobRequest) GetJobId() string {
@@ -2504,7 +2604,7 @@ type WatchJobRequest struct {
 
 func (x *WatchJobRequest) Reset() {
 	*x = WatchJobRequest{}
-	mi := &file_grover_proto_msgTypes[29]
+	mi := &file_grover_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2516,7 +2616,7 @@ func (x *WatchJobRequest) String() string {
 func (*WatchJobRequest) ProtoMessage() {}
 
 func (x *WatchJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[29]
+	mi := &file_grover_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2529,7 +2629,7 @@ func (x *WatchJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchJobRequest.ProtoReflect.Descriptor instead.
 func (*WatchJobRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{29}
+	return file_grover_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *WatchJobRequest) GetJobId() string {
@@ -2562,7 +2662,7 @@ type DeletePathRequest struct {
 
 func (x *DeletePathRequest) Reset() {
 	*x = DeletePathRequest{}
-	mi := &file_grover_proto_msgTypes[30]
+	mi := &file_grover_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2574,7 +2674,7 @@ func (x *DeletePathRequest) String() string {
 func (*DeletePathRequest) ProtoMessage() {}
 
 func (x *DeletePathRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[30]
+	mi := &file_grover_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2587,7 +2687,7 @@ func (x *DeletePathRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeletePathRequest.ProtoReflect.Descriptor instead.
 func (*DeletePathRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{30}
+	return file_grover_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *DeletePathRequest) GetPath() string {
@@ -2608,7 +2708,7 @@ type ManifestFile struct {
 
 func (x *ManifestFile) Reset() {
 	*x = ManifestFile{}
-	mi := &file_grover_proto_msgTypes[31]
+	mi := &file_grover_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2620,7 +2720,7 @@ func (x *ManifestFile) String() string {
 func (*ManifestFile) ProtoMessage() {}
 
 func (x *ManifestFile) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[31]
+	mi := &file_grover_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2633,7 +2733,7 @@ func (x *ManifestFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ManifestFile.ProtoReflect.Descriptor instead.
 func (*ManifestFile) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{31}
+	return file_grover_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ManifestFile) GetSourcePath() string {
@@ -2677,7 +2777,7 @@ type Manifest struct {
 
 func (x *Manifest) Reset() {
 	*x = Manifest{}
-	mi := &file_grover_proto_msgTypes[32]
+	mi := &file_grover_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2689,7 +2789,7 @@ func (x *Manifest) String() string {
 func (*Manifest) ProtoMessage() {}
 
 func (x *Manifest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[32]
+	mi := &file_grover_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2702,7 +2802,7 @@ func (x *Manifest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Manifest.ProtoReflect.Descriptor instead.
 func (*Manifest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{32}
+	return file_grover_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *Manifest) GetJobId() string {
@@ -2802,7 +2902,7 @@ type HistoryEntry struct {
 
 func (x *HistoryEntry) Reset() {
 	*x = HistoryEntry{}
-	mi := &file_grover_proto_msgTypes[33]
+	mi := &file_grover_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2814,7 +2914,7 @@ func (x *HistoryEntry) String() string {
 func (*HistoryEntry) ProtoMessage() {}
 
 func (x *HistoryEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[33]
+	mi := &file_grover_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2827,7 +2927,7 @@ func (x *HistoryEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryEntry.ProtoReflect.Descriptor instead.
 func (*HistoryEntry) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{33}
+	return file_grover_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *HistoryEntry) GetJobId() string {
@@ -2926,7 +3026,7 @@ type ListHistoryRequest struct {
 
 func (x *ListHistoryRequest) Reset() {
 	*x = ListHistoryRequest{}
-	mi := &file_grover_proto_msgTypes[34]
+	mi := &file_grover_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2938,7 +3038,7 @@ func (x *ListHistoryRequest) String() string {
 func (*ListHistoryRequest) ProtoMessage() {}
 
 func (x *ListHistoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[34]
+	mi := &file_grover_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2951,7 +3051,7 @@ func (x *ListHistoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListHistoryRequest.ProtoReflect.Descriptor instead.
 func (*ListHistoryRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{34}
+	return file_grover_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ListHistoryRequest) GetRouteId() string {
@@ -2991,7 +3091,7 @@ type HistoryList struct {
 
 func (x *HistoryList) Reset() {
 	*x = HistoryList{}
-	mi := &file_grover_proto_msgTypes[35]
+	mi := &file_grover_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3003,7 +3103,7 @@ func (x *HistoryList) String() string {
 func (*HistoryList) ProtoMessage() {}
 
 func (x *HistoryList) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[35]
+	mi := &file_grover_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3016,7 +3116,7 @@ func (x *HistoryList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryList.ProtoReflect.Descriptor instead.
 func (*HistoryList) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{35}
+	return file_grover_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *HistoryList) GetJobs() []*HistoryEntry {
@@ -3036,7 +3136,7 @@ type HistoryRef struct {
 
 func (x *HistoryRef) Reset() {
 	*x = HistoryRef{}
-	mi := &file_grover_proto_msgTypes[36]
+	mi := &file_grover_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3048,7 +3148,7 @@ func (x *HistoryRef) String() string {
 func (*HistoryRef) ProtoMessage() {}
 
 func (x *HistoryRef) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[36]
+	mi := &file_grover_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3061,7 +3161,7 @@ func (x *HistoryRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryRef.ProtoReflect.Descriptor instead.
 func (*HistoryRef) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{36}
+	return file_grover_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *HistoryRef) GetJobId() string {
@@ -3089,7 +3189,7 @@ type HistoryRecord struct {
 
 func (x *HistoryRecord) Reset() {
 	*x = HistoryRecord{}
-	mi := &file_grover_proto_msgTypes[37]
+	mi := &file_grover_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3101,7 +3201,7 @@ func (x *HistoryRecord) String() string {
 func (*HistoryRecord) ProtoMessage() {}
 
 func (x *HistoryRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[37]
+	mi := &file_grover_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3114,7 +3214,7 @@ func (x *HistoryRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryRecord.ProtoReflect.Descriptor instead.
 func (*HistoryRecord) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{37}
+	return file_grover_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *HistoryRecord) GetEntry() *HistoryEntry {
@@ -3149,7 +3249,7 @@ type ListSnapshotsRequest struct {
 
 func (x *ListSnapshotsRequest) Reset() {
 	*x = ListSnapshotsRequest{}
-	mi := &file_grover_proto_msgTypes[38]
+	mi := &file_grover_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3161,7 +3261,7 @@ func (x *ListSnapshotsRequest) String() string {
 func (*ListSnapshotsRequest) ProtoMessage() {}
 
 func (x *ListSnapshotsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[38]
+	mi := &file_grover_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3174,7 +3274,7 @@ func (x *ListSnapshotsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSnapshotsRequest.ProtoReflect.Descriptor instead.
 func (*ListSnapshotsRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{38}
+	return file_grover_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *ListSnapshotsRequest) GetJobId() string {
@@ -3209,7 +3309,7 @@ type EnergyRequest struct {
 
 func (x *EnergyRequest) Reset() {
 	*x = EnergyRequest{}
-	mi := &file_grover_proto_msgTypes[39]
+	mi := &file_grover_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3221,7 +3321,7 @@ func (x *EnergyRequest) String() string {
 func (*EnergyRequest) ProtoMessage() {}
 
 func (x *EnergyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[39]
+	mi := &file_grover_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3234,7 +3334,7 @@ func (x *EnergyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnergyRequest.ProtoReflect.Descriptor instead.
 func (*EnergyRequest) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{39}
+	return file_grover_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *EnergyRequest) GetJobId() string {
@@ -3268,7 +3368,7 @@ type EnergyCSV struct {
 
 func (x *EnergyCSV) Reset() {
 	*x = EnergyCSV{}
-	mi := &file_grover_proto_msgTypes[40]
+	mi := &file_grover_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3280,7 +3380,7 @@ func (x *EnergyCSV) String() string {
 func (*EnergyCSV) ProtoMessage() {}
 
 func (x *EnergyCSV) ProtoReflect() protoreflect.Message {
-	mi := &file_grover_proto_msgTypes[40]
+	mi := &file_grover_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3293,7 +3393,7 @@ func (x *EnergyCSV) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnergyCSV.ProtoReflect.Descriptor instead.
 func (*EnergyCSV) Descriptor() ([]byte, []int) {
-	return file_grover_proto_rawDescGZIP(), []int{40}
+	return file_grover_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *EnergyCSV) GetHeader() string {
@@ -3340,7 +3440,13 @@ const file_grover_proto_rawDesc = "" +
 	"\x06errors\x18\x04 \x01(\x04R\x06errors\x12-\n" +
 	"\x12active_connections\x18\x05 \x01(\rR\x11activeConnections\x12\x1f\n" +
 	"\vaverage_bps\x18\x06 \x01(\x01R\n" +
-	"averageBps\"\xb6\x03\n" +
+	"averageBps\"_\n" +
+	"\bNodeInfo\x12.\n" +
+	"\x13data_advertise_host\x18\x01 \x01(\tR\x11dataAdvertiseHost\x12#\n" +
+	"\rdata_prefixes\x18\x02 \x03(\tR\fdataPrefixes\"t\n" +
+	"\fProbeRequest\x123\n" +
+	"\bprotocol\x18\x01 \x01(\x0e2\x17.grover.v1.DataProtocolR\bprotocol\x12/\n" +
+	"\x06target\x18\x02 \x01(\v2\x17.grover.v1.DataEndpointR\x06target\"\xb6\x03\n" +
 	"\aForward\x12\x1d\n" +
 	"\n" +
 	"forward_id\x18\x01 \x01(\tR\tforwardId\x12\x19\n" +
@@ -3372,16 +3478,15 @@ const file_grover_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x02 \x01(\tR\tsessionId\"=\n" +
 	"\vForwardList\x12.\n" +
-	"\bforwards\x18\x01 \x03(\v2\x12.grover.v1.ForwardR\bforwards\"\xbe\x02\n" +
+	"\bforwards\x18\x01 \x03(\v2\x12.grover.v1.ForwardR\bforwards\"\xc3\x01\n" +
 	"\x05Route\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
-	"\x06source\x18\x02 \x01(\tR\x06source\x12 \n" +
-	"\vdestination\x18\x03 \x01(\tR\vdestination\x12\x10\n" +
-	"\x03via\x18\x04 \x03(\tR\x03via\x123\n" +
-	"\bprotocol\x18\x05 \x01(\x0e2\x17.grover.v1.DataProtocolR\bprotocol\x12>\n" +
-	"\fconnect_from\x18\x06 \x01(\x0e2\x1b.grover.v1.ConnectionOriginR\vconnectFrom\x12/\n" +
-	"\x14created_at_unix_nano\x18\a \x01(\x03R\x11createdAtUnixNano\x12/\n" +
-	"\x14updated_at_unix_nano\x18\b \x01(\x03R\x11updatedAtUnixNano\"\x1e\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\f\n" +
+	"\x01a\x18\x02 \x01(\tR\x01a\x12\f\n" +
+	"\x01b\x18\x03 \x01(\tR\x01b\x12\x10\n" +
+	"\x03via\x18\x04 \x03(\tR\x03via\x12\x16\n" +
+	"\x06dialer\x18\x05 \x01(\tR\x06dialer\x12/\n" +
+	"\x14created_at_unix_nano\x18\x06 \x01(\x03R\x11createdAtUnixNano\x12/\n" +
+	"\x14updated_at_unix_nano\x18\a \x01(\x03R\x11updatedAtUnixNano\"\x1e\n" +
 	"\bRouteRef\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\"5\n" +
 	"\tRouteList\x12(\n" +
@@ -3610,7 +3715,10 @@ const file_grover_proto_rawDesc = "" +
 	"\bFileView\x12\x12\n" +
 	"\x0eFILE_VIEW_NONE\x10\x00\x12\x14\n" +
 	"\x10FILE_VIEW_ACTIVE\x10\x01\x12\x11\n" +
-	"\rFILE_VIEW_ALL\x10\x022\x8f\x02\n" +
+	"\rFILE_VIEW_ALL\x10\x022s\n" +
+	"\vNodeControl\x120\n" +
+	"\aGetInfo\x12\x10.grover.v1.Empty\x1a\x13.grover.v1.NodeInfo\x122\n" +
+	"\x05Probe\x12\x17.grover.v1.ProbeRequest\x1a\x10.grover.v1.Empty2\x8f\x02\n" +
 	"\fRelayControl\x12D\n" +
 	"\rCreateForward\x12\x1f.grover.v1.CreateForwardRequest\x1a\x12.grover.v1.Forward\x127\n" +
 	"\n" +
@@ -3660,7 +3768,7 @@ func file_grover_proto_rawDescGZIP() []byte {
 }
 
 var file_grover_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_grover_proto_msgTypes = make([]protoimpl.MessageInfo, 41)
+var file_grover_proto_msgTypes = make([]protoimpl.MessageInfo, 43)
 var file_grover_proto_goTypes = []any{
 	(DataProtocol)(0),              // 0: grover.v1.DataProtocol
 	(ConnectionOrigin)(0),          // 1: grover.v1.ConnectionOrigin
@@ -3671,56 +3779,58 @@ var file_grover_proto_goTypes = []any{
 	(*DataEndpoint)(nil),           // 6: grover.v1.DataEndpoint
 	(*Tuning)(nil),                 // 7: grover.v1.Tuning
 	(*Stats)(nil),                  // 8: grover.v1.Stats
-	(*Forward)(nil),                // 9: grover.v1.Forward
-	(*CreateForwardRequest)(nil),   // 10: grover.v1.CreateForwardRequest
-	(*ForwardRef)(nil),             // 11: grover.v1.ForwardRef
-	(*ListForwardsRequest)(nil),    // 12: grover.v1.ListForwardsRequest
-	(*ForwardList)(nil),            // 13: grover.v1.ForwardList
-	(*Route)(nil),                  // 14: grover.v1.Route
-	(*RouteRef)(nil),               // 15: grover.v1.RouteRef
-	(*RouteList)(nil),              // 16: grover.v1.RouteList
-	(*TransferEndpoint)(nil),       // 17: grover.v1.TransferEndpoint
-	(*Hop)(nil),                    // 18: grover.v1.Hop
-	(*RouteSession)(nil),           // 19: grover.v1.RouteSession
-	(*SessionRef)(nil),             // 20: grover.v1.SessionRef
-	(*ListSessionsRequest)(nil),    // 21: grover.v1.ListSessionsRequest
-	(*SessionList)(nil),            // 22: grover.v1.SessionList
-	(*PrepareEndpointRequest)(nil), // 23: grover.v1.PrepareEndpointRequest
-	(*EndpointRef)(nil),            // 24: grover.v1.EndpointRef
-	(*StreamState)(nil),            // 25: grover.v1.StreamState
-	(*FileState)(nil),              // 26: grover.v1.FileState
-	(*Job)(nil),                    // 27: grover.v1.Job
-	(*StartJobRequest)(nil),        // 28: grover.v1.StartJobRequest
-	(*GetJobRequest)(nil),          // 29: grover.v1.GetJobRequest
-	(*ListJobsRequest)(nil),        // 30: grover.v1.ListJobsRequest
-	(*JobList)(nil),                // 31: grover.v1.JobList
-	(*JobRef)(nil),                 // 32: grover.v1.JobRef
-	(*TuneJobRequest)(nil),         // 33: grover.v1.TuneJobRequest
-	(*WatchJobRequest)(nil),        // 34: grover.v1.WatchJobRequest
-	(*DeletePathRequest)(nil),      // 35: grover.v1.DeletePathRequest
-	(*ManifestFile)(nil),           // 36: grover.v1.ManifestFile
-	(*Manifest)(nil),               // 37: grover.v1.Manifest
-	(*HistoryEntry)(nil),           // 38: grover.v1.HistoryEntry
-	(*ListHistoryRequest)(nil),     // 39: grover.v1.ListHistoryRequest
-	(*HistoryList)(nil),            // 40: grover.v1.HistoryList
-	(*HistoryRef)(nil),             // 41: grover.v1.HistoryRef
-	(*HistoryRecord)(nil),          // 42: grover.v1.HistoryRecord
-	(*ListSnapshotsRequest)(nil),   // 43: grover.v1.ListSnapshotsRequest
-	(*EnergyRequest)(nil),          // 44: grover.v1.EnergyRequest
-	(*EnergyCSV)(nil),              // 45: grover.v1.EnergyCSV
+	(*NodeInfo)(nil),               // 9: grover.v1.NodeInfo
+	(*ProbeRequest)(nil),           // 10: grover.v1.ProbeRequest
+	(*Forward)(nil),                // 11: grover.v1.Forward
+	(*CreateForwardRequest)(nil),   // 12: grover.v1.CreateForwardRequest
+	(*ForwardRef)(nil),             // 13: grover.v1.ForwardRef
+	(*ListForwardsRequest)(nil),    // 14: grover.v1.ListForwardsRequest
+	(*ForwardList)(nil),            // 15: grover.v1.ForwardList
+	(*Route)(nil),                  // 16: grover.v1.Route
+	(*RouteRef)(nil),               // 17: grover.v1.RouteRef
+	(*RouteList)(nil),              // 18: grover.v1.RouteList
+	(*TransferEndpoint)(nil),       // 19: grover.v1.TransferEndpoint
+	(*Hop)(nil),                    // 20: grover.v1.Hop
+	(*RouteSession)(nil),           // 21: grover.v1.RouteSession
+	(*SessionRef)(nil),             // 22: grover.v1.SessionRef
+	(*ListSessionsRequest)(nil),    // 23: grover.v1.ListSessionsRequest
+	(*SessionList)(nil),            // 24: grover.v1.SessionList
+	(*PrepareEndpointRequest)(nil), // 25: grover.v1.PrepareEndpointRequest
+	(*EndpointRef)(nil),            // 26: grover.v1.EndpointRef
+	(*StreamState)(nil),            // 27: grover.v1.StreamState
+	(*FileState)(nil),              // 28: grover.v1.FileState
+	(*Job)(nil),                    // 29: grover.v1.Job
+	(*StartJobRequest)(nil),        // 30: grover.v1.StartJobRequest
+	(*GetJobRequest)(nil),          // 31: grover.v1.GetJobRequest
+	(*ListJobsRequest)(nil),        // 32: grover.v1.ListJobsRequest
+	(*JobList)(nil),                // 33: grover.v1.JobList
+	(*JobRef)(nil),                 // 34: grover.v1.JobRef
+	(*TuneJobRequest)(nil),         // 35: grover.v1.TuneJobRequest
+	(*WatchJobRequest)(nil),        // 36: grover.v1.WatchJobRequest
+	(*DeletePathRequest)(nil),      // 37: grover.v1.DeletePathRequest
+	(*ManifestFile)(nil),           // 38: grover.v1.ManifestFile
+	(*Manifest)(nil),               // 39: grover.v1.Manifest
+	(*HistoryEntry)(nil),           // 40: grover.v1.HistoryEntry
+	(*ListHistoryRequest)(nil),     // 41: grover.v1.ListHistoryRequest
+	(*HistoryList)(nil),            // 42: grover.v1.HistoryList
+	(*HistoryRef)(nil),             // 43: grover.v1.HistoryRef
+	(*HistoryRecord)(nil),          // 44: grover.v1.HistoryRecord
+	(*ListSnapshotsRequest)(nil),   // 45: grover.v1.ListSnapshotsRequest
+	(*EnergyRequest)(nil),          // 46: grover.v1.EnergyRequest
+	(*EnergyCSV)(nil),              // 47: grover.v1.EnergyCSV
 }
 var file_grover_proto_depIdxs = []int32{
-	0,  // 0: grover.v1.Forward.protocol:type_name -> grover.v1.DataProtocol
-	6,  // 1: grover.v1.Forward.ingress:type_name -> grover.v1.DataEndpoint
-	6,  // 2: grover.v1.Forward.egress:type_name -> grover.v1.DataEndpoint
-	2,  // 3: grover.v1.Forward.state:type_name -> grover.v1.RuntimeState
-	8,  // 4: grover.v1.Forward.stats:type_name -> grover.v1.Stats
-	0,  // 5: grover.v1.CreateForwardRequest.protocol:type_name -> grover.v1.DataProtocol
-	6,  // 6: grover.v1.CreateForwardRequest.egress:type_name -> grover.v1.DataEndpoint
-	9,  // 7: grover.v1.ForwardList.forwards:type_name -> grover.v1.Forward
-	0,  // 8: grover.v1.Route.protocol:type_name -> grover.v1.DataProtocol
-	1,  // 9: grover.v1.Route.connect_from:type_name -> grover.v1.ConnectionOrigin
-	14, // 10: grover.v1.RouteList.routes:type_name -> grover.v1.Route
+	0,  // 0: grover.v1.ProbeRequest.protocol:type_name -> grover.v1.DataProtocol
+	6,  // 1: grover.v1.ProbeRequest.target:type_name -> grover.v1.DataEndpoint
+	0,  // 2: grover.v1.Forward.protocol:type_name -> grover.v1.DataProtocol
+	6,  // 3: grover.v1.Forward.ingress:type_name -> grover.v1.DataEndpoint
+	6,  // 4: grover.v1.Forward.egress:type_name -> grover.v1.DataEndpoint
+	2,  // 5: grover.v1.Forward.state:type_name -> grover.v1.RuntimeState
+	8,  // 6: grover.v1.Forward.stats:type_name -> grover.v1.Stats
+	0,  // 7: grover.v1.CreateForwardRequest.protocol:type_name -> grover.v1.DataProtocol
+	6,  // 8: grover.v1.CreateForwardRequest.egress:type_name -> grover.v1.DataEndpoint
+	11, // 9: grover.v1.ForwardList.forwards:type_name -> grover.v1.Forward
+	16, // 10: grover.v1.RouteList.routes:type_name -> grover.v1.Route
 	3,  // 11: grover.v1.TransferEndpoint.role:type_name -> grover.v1.EndpointRole
 	0,  // 12: grover.v1.TransferEndpoint.protocol:type_name -> grover.v1.DataProtocol
 	1,  // 13: grover.v1.TransferEndpoint.connect_from:type_name -> grover.v1.ConnectionOrigin
@@ -3729,95 +3839,99 @@ var file_grover_proto_depIdxs = []int32{
 	6,  // 16: grover.v1.Hop.egress:type_name -> grover.v1.DataEndpoint
 	0,  // 17: grover.v1.RouteSession.protocol:type_name -> grover.v1.DataProtocol
 	1,  // 18: grover.v1.RouteSession.connect_from:type_name -> grover.v1.ConnectionOrigin
-	17, // 19: grover.v1.RouteSession.source:type_name -> grover.v1.TransferEndpoint
-	17, // 20: grover.v1.RouteSession.destination:type_name -> grover.v1.TransferEndpoint
-	18, // 21: grover.v1.RouteSession.hops:type_name -> grover.v1.Hop
+	19, // 19: grover.v1.RouteSession.source:type_name -> grover.v1.TransferEndpoint
+	19, // 20: grover.v1.RouteSession.destination:type_name -> grover.v1.TransferEndpoint
+	20, // 21: grover.v1.RouteSession.hops:type_name -> grover.v1.Hop
 	6,  // 22: grover.v1.RouteSession.data:type_name -> grover.v1.DataEndpoint
 	2,  // 23: grover.v1.RouteSession.state:type_name -> grover.v1.RuntimeState
-	19, // 24: grover.v1.SessionList.sessions:type_name -> grover.v1.RouteSession
+	21, // 24: grover.v1.SessionList.sessions:type_name -> grover.v1.RouteSession
 	3,  // 25: grover.v1.PrepareEndpointRequest.role:type_name -> grover.v1.EndpointRole
 	0,  // 26: grover.v1.PrepareEndpointRequest.protocol:type_name -> grover.v1.DataProtocol
 	1,  // 27: grover.v1.PrepareEndpointRequest.connect_from:type_name -> grover.v1.ConnectionOrigin
 	6,  // 28: grover.v1.PrepareEndpointRequest.dial:type_name -> grover.v1.DataEndpoint
 	2,  // 29: grover.v1.StreamState.state:type_name -> grover.v1.RuntimeState
 	2,  // 30: grover.v1.FileState.state:type_name -> grover.v1.RuntimeState
-	25, // 31: grover.v1.FileState.streams:type_name -> grover.v1.StreamState
+	27, // 31: grover.v1.FileState.streams:type_name -> grover.v1.StreamState
 	3,  // 32: grover.v1.Job.role:type_name -> grover.v1.EndpointRole
 	2,  // 33: grover.v1.Job.state:type_name -> grover.v1.RuntimeState
 	0,  // 34: grover.v1.Job.protocol:type_name -> grover.v1.DataProtocol
 	6,  // 35: grover.v1.Job.destination_data:type_name -> grover.v1.DataEndpoint
 	7,  // 36: grover.v1.Job.tuning:type_name -> grover.v1.Tuning
-	26, // 37: grover.v1.Job.files:type_name -> grover.v1.FileState
+	28, // 37: grover.v1.Job.files:type_name -> grover.v1.FileState
 	7,  // 38: grover.v1.StartJobRequest.tuning:type_name -> grover.v1.Tuning
 	4,  // 39: grover.v1.GetJobRequest.files:type_name -> grover.v1.FileView
-	27, // 40: grover.v1.JobList.jobs:type_name -> grover.v1.Job
+	29, // 40: grover.v1.JobList.jobs:type_name -> grover.v1.Job
 	7,  // 41: grover.v1.TuneJobRequest.tuning:type_name -> grover.v1.Tuning
 	4,  // 42: grover.v1.WatchJobRequest.files:type_name -> grover.v1.FileView
 	3,  // 43: grover.v1.Manifest.role:type_name -> grover.v1.EndpointRole
 	0,  // 44: grover.v1.Manifest.protocol:type_name -> grover.v1.DataProtocol
 	7,  // 45: grover.v1.Manifest.tuning:type_name -> grover.v1.Tuning
-	36, // 46: grover.v1.Manifest.files:type_name -> grover.v1.ManifestFile
+	38, // 46: grover.v1.Manifest.files:type_name -> grover.v1.ManifestFile
 	3,  // 47: grover.v1.HistoryEntry.role:type_name -> grover.v1.EndpointRole
 	2,  // 48: grover.v1.HistoryEntry.state:type_name -> grover.v1.RuntimeState
-	38, // 49: grover.v1.HistoryList.jobs:type_name -> grover.v1.HistoryEntry
+	40, // 49: grover.v1.HistoryList.jobs:type_name -> grover.v1.HistoryEntry
 	3,  // 50: grover.v1.HistoryRef.role:type_name -> grover.v1.EndpointRole
-	38, // 51: grover.v1.HistoryRecord.entry:type_name -> grover.v1.HistoryEntry
-	37, // 52: grover.v1.HistoryRecord.manifest:type_name -> grover.v1.Manifest
-	27, // 53: grover.v1.HistoryRecord.final:type_name -> grover.v1.Job
+	40, // 51: grover.v1.HistoryRecord.entry:type_name -> grover.v1.HistoryEntry
+	39, // 52: grover.v1.HistoryRecord.manifest:type_name -> grover.v1.Manifest
+	29, // 53: grover.v1.HistoryRecord.final:type_name -> grover.v1.Job
 	3,  // 54: grover.v1.ListSnapshotsRequest.role:type_name -> grover.v1.EndpointRole
 	3,  // 55: grover.v1.EnergyRequest.role:type_name -> grover.v1.EndpointRole
-	10, // 56: grover.v1.RelayControl.CreateForward:input_type -> grover.v1.CreateForwardRequest
-	11, // 57: grover.v1.RelayControl.GetForward:input_type -> grover.v1.ForwardRef
-	12, // 58: grover.v1.RelayControl.ListForwards:input_type -> grover.v1.ListForwardsRequest
-	11, // 59: grover.v1.RelayControl.DeleteForward:input_type -> grover.v1.ForwardRef
-	14, // 60: grover.v1.RouteControl.PutRoute:input_type -> grover.v1.Route
-	15, // 61: grover.v1.RouteControl.GetRoute:input_type -> grover.v1.RouteRef
-	5,  // 62: grover.v1.RouteControl.ListRoutes:input_type -> grover.v1.Empty
-	15, // 63: grover.v1.RouteControl.DeleteRoute:input_type -> grover.v1.RouteRef
-	19, // 64: grover.v1.SessionControl.CreateSession:input_type -> grover.v1.RouteSession
-	20, // 65: grover.v1.SessionControl.GetSession:input_type -> grover.v1.SessionRef
-	21, // 66: grover.v1.SessionControl.ListSessions:input_type -> grover.v1.ListSessionsRequest
-	20, // 67: grover.v1.SessionControl.DeleteSession:input_type -> grover.v1.SessionRef
-	23, // 68: grover.v1.TransferControl.PrepareEndpoint:input_type -> grover.v1.PrepareEndpointRequest
-	24, // 69: grover.v1.TransferControl.CloseEndpoint:input_type -> grover.v1.EndpointRef
-	28, // 70: grover.v1.TransferControl.StartJob:input_type -> grover.v1.StartJobRequest
-	29, // 71: grover.v1.TransferControl.GetJob:input_type -> grover.v1.GetJobRequest
-	30, // 72: grover.v1.TransferControl.ListJobs:input_type -> grover.v1.ListJobsRequest
-	32, // 73: grover.v1.TransferControl.AbortJob:input_type -> grover.v1.JobRef
-	33, // 74: grover.v1.TransferControl.TuneJob:input_type -> grover.v1.TuneJobRequest
-	34, // 75: grover.v1.TransferControl.WatchJob:input_type -> grover.v1.WatchJobRequest
-	35, // 76: grover.v1.TransferControl.DeletePath:input_type -> grover.v1.DeletePathRequest
-	39, // 77: grover.v1.HistoryControl.ListHistory:input_type -> grover.v1.ListHistoryRequest
-	41, // 78: grover.v1.HistoryControl.GetHistory:input_type -> grover.v1.HistoryRef
-	43, // 79: grover.v1.HistoryControl.ListSnapshots:input_type -> grover.v1.ListSnapshotsRequest
-	44, // 80: grover.v1.HistoryControl.GetEnergy:input_type -> grover.v1.EnergyRequest
-	9,  // 81: grover.v1.RelayControl.CreateForward:output_type -> grover.v1.Forward
-	9,  // 82: grover.v1.RelayControl.GetForward:output_type -> grover.v1.Forward
-	13, // 83: grover.v1.RelayControl.ListForwards:output_type -> grover.v1.ForwardList
-	5,  // 84: grover.v1.RelayControl.DeleteForward:output_type -> grover.v1.Empty
-	14, // 85: grover.v1.RouteControl.PutRoute:output_type -> grover.v1.Route
-	14, // 86: grover.v1.RouteControl.GetRoute:output_type -> grover.v1.Route
-	16, // 87: grover.v1.RouteControl.ListRoutes:output_type -> grover.v1.RouteList
-	5,  // 88: grover.v1.RouteControl.DeleteRoute:output_type -> grover.v1.Empty
-	19, // 89: grover.v1.SessionControl.CreateSession:output_type -> grover.v1.RouteSession
-	19, // 90: grover.v1.SessionControl.GetSession:output_type -> grover.v1.RouteSession
-	22, // 91: grover.v1.SessionControl.ListSessions:output_type -> grover.v1.SessionList
-	5,  // 92: grover.v1.SessionControl.DeleteSession:output_type -> grover.v1.Empty
-	17, // 93: grover.v1.TransferControl.PrepareEndpoint:output_type -> grover.v1.TransferEndpoint
-	5,  // 94: grover.v1.TransferControl.CloseEndpoint:output_type -> grover.v1.Empty
-	27, // 95: grover.v1.TransferControl.StartJob:output_type -> grover.v1.Job
-	27, // 96: grover.v1.TransferControl.GetJob:output_type -> grover.v1.Job
-	31, // 97: grover.v1.TransferControl.ListJobs:output_type -> grover.v1.JobList
-	27, // 98: grover.v1.TransferControl.AbortJob:output_type -> grover.v1.Job
-	27, // 99: grover.v1.TransferControl.TuneJob:output_type -> grover.v1.Job
-	27, // 100: grover.v1.TransferControl.WatchJob:output_type -> grover.v1.Job
-	5,  // 101: grover.v1.TransferControl.DeletePath:output_type -> grover.v1.Empty
-	40, // 102: grover.v1.HistoryControl.ListHistory:output_type -> grover.v1.HistoryList
-	42, // 103: grover.v1.HistoryControl.GetHistory:output_type -> grover.v1.HistoryRecord
-	31, // 104: grover.v1.HistoryControl.ListSnapshots:output_type -> grover.v1.JobList
-	45, // 105: grover.v1.HistoryControl.GetEnergy:output_type -> grover.v1.EnergyCSV
-	81, // [81:106] is the sub-list for method output_type
-	56, // [56:81] is the sub-list for method input_type
+	5,  // 56: grover.v1.NodeControl.GetInfo:input_type -> grover.v1.Empty
+	10, // 57: grover.v1.NodeControl.Probe:input_type -> grover.v1.ProbeRequest
+	12, // 58: grover.v1.RelayControl.CreateForward:input_type -> grover.v1.CreateForwardRequest
+	13, // 59: grover.v1.RelayControl.GetForward:input_type -> grover.v1.ForwardRef
+	14, // 60: grover.v1.RelayControl.ListForwards:input_type -> grover.v1.ListForwardsRequest
+	13, // 61: grover.v1.RelayControl.DeleteForward:input_type -> grover.v1.ForwardRef
+	16, // 62: grover.v1.RouteControl.PutRoute:input_type -> grover.v1.Route
+	17, // 63: grover.v1.RouteControl.GetRoute:input_type -> grover.v1.RouteRef
+	5,  // 64: grover.v1.RouteControl.ListRoutes:input_type -> grover.v1.Empty
+	17, // 65: grover.v1.RouteControl.DeleteRoute:input_type -> grover.v1.RouteRef
+	21, // 66: grover.v1.SessionControl.CreateSession:input_type -> grover.v1.RouteSession
+	22, // 67: grover.v1.SessionControl.GetSession:input_type -> grover.v1.SessionRef
+	23, // 68: grover.v1.SessionControl.ListSessions:input_type -> grover.v1.ListSessionsRequest
+	22, // 69: grover.v1.SessionControl.DeleteSession:input_type -> grover.v1.SessionRef
+	25, // 70: grover.v1.TransferControl.PrepareEndpoint:input_type -> grover.v1.PrepareEndpointRequest
+	26, // 71: grover.v1.TransferControl.CloseEndpoint:input_type -> grover.v1.EndpointRef
+	30, // 72: grover.v1.TransferControl.StartJob:input_type -> grover.v1.StartJobRequest
+	31, // 73: grover.v1.TransferControl.GetJob:input_type -> grover.v1.GetJobRequest
+	32, // 74: grover.v1.TransferControl.ListJobs:input_type -> grover.v1.ListJobsRequest
+	34, // 75: grover.v1.TransferControl.AbortJob:input_type -> grover.v1.JobRef
+	35, // 76: grover.v1.TransferControl.TuneJob:input_type -> grover.v1.TuneJobRequest
+	36, // 77: grover.v1.TransferControl.WatchJob:input_type -> grover.v1.WatchJobRequest
+	37, // 78: grover.v1.TransferControl.DeletePath:input_type -> grover.v1.DeletePathRequest
+	41, // 79: grover.v1.HistoryControl.ListHistory:input_type -> grover.v1.ListHistoryRequest
+	43, // 80: grover.v1.HistoryControl.GetHistory:input_type -> grover.v1.HistoryRef
+	45, // 81: grover.v1.HistoryControl.ListSnapshots:input_type -> grover.v1.ListSnapshotsRequest
+	46, // 82: grover.v1.HistoryControl.GetEnergy:input_type -> grover.v1.EnergyRequest
+	9,  // 83: grover.v1.NodeControl.GetInfo:output_type -> grover.v1.NodeInfo
+	5,  // 84: grover.v1.NodeControl.Probe:output_type -> grover.v1.Empty
+	11, // 85: grover.v1.RelayControl.CreateForward:output_type -> grover.v1.Forward
+	11, // 86: grover.v1.RelayControl.GetForward:output_type -> grover.v1.Forward
+	15, // 87: grover.v1.RelayControl.ListForwards:output_type -> grover.v1.ForwardList
+	5,  // 88: grover.v1.RelayControl.DeleteForward:output_type -> grover.v1.Empty
+	16, // 89: grover.v1.RouteControl.PutRoute:output_type -> grover.v1.Route
+	16, // 90: grover.v1.RouteControl.GetRoute:output_type -> grover.v1.Route
+	18, // 91: grover.v1.RouteControl.ListRoutes:output_type -> grover.v1.RouteList
+	5,  // 92: grover.v1.RouteControl.DeleteRoute:output_type -> grover.v1.Empty
+	21, // 93: grover.v1.SessionControl.CreateSession:output_type -> grover.v1.RouteSession
+	21, // 94: grover.v1.SessionControl.GetSession:output_type -> grover.v1.RouteSession
+	24, // 95: grover.v1.SessionControl.ListSessions:output_type -> grover.v1.SessionList
+	5,  // 96: grover.v1.SessionControl.DeleteSession:output_type -> grover.v1.Empty
+	19, // 97: grover.v1.TransferControl.PrepareEndpoint:output_type -> grover.v1.TransferEndpoint
+	5,  // 98: grover.v1.TransferControl.CloseEndpoint:output_type -> grover.v1.Empty
+	29, // 99: grover.v1.TransferControl.StartJob:output_type -> grover.v1.Job
+	29, // 100: grover.v1.TransferControl.GetJob:output_type -> grover.v1.Job
+	33, // 101: grover.v1.TransferControl.ListJobs:output_type -> grover.v1.JobList
+	29, // 102: grover.v1.TransferControl.AbortJob:output_type -> grover.v1.Job
+	29, // 103: grover.v1.TransferControl.TuneJob:output_type -> grover.v1.Job
+	29, // 104: grover.v1.TransferControl.WatchJob:output_type -> grover.v1.Job
+	5,  // 105: grover.v1.TransferControl.DeletePath:output_type -> grover.v1.Empty
+	42, // 106: grover.v1.HistoryControl.ListHistory:output_type -> grover.v1.HistoryList
+	44, // 107: grover.v1.HistoryControl.GetHistory:output_type -> grover.v1.HistoryRecord
+	33, // 108: grover.v1.HistoryControl.ListSnapshots:output_type -> grover.v1.JobList
+	47, // 109: grover.v1.HistoryControl.GetEnergy:output_type -> grover.v1.EnergyCSV
+	83, // [83:110] is the sub-list for method output_type
+	56, // [56:83] is the sub-list for method input_type
 	56, // [56:56] is the sub-list for extension type_name
 	56, // [56:56] is the sub-list for extension extendee
 	0,  // [0:56] is the sub-list for field type_name
@@ -3834,9 +3948,9 @@ func file_grover_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_grover_proto_rawDesc), len(file_grover_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   41,
+			NumMessages:   43,
 			NumExtensions: 0,
-			NumServices:   5,
+			NumServices:   6,
 		},
 		GoTypes:           file_grover_proto_goTypes,
 		DependencyIndexes: file_grover_proto_depIdxs,

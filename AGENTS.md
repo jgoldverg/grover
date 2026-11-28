@@ -32,6 +32,11 @@ integration/    in-process multi-node tests through orchestrate
 
 ## Rules
 
+- A route is a two-way path. Direction and protocol belong to a transfer; do not
+  put them on routes or ask users to make one route per combination.
+- CLI output names nodes by profile (`app.cfg.NameOf`), never by raw address.
+- Nodes are interchangeable. Nothing about a node's configuration may depend on
+  whether a route uses it as source, destination, or relay.
 - The CLI never moves file bytes. groverd owns the data plane.
 - Relays and sessions never see file names, ranges, or jobs. Jobs never create
   network paths.

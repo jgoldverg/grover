@@ -18,8 +18,8 @@ groverd:
 
 # Cross-compile for Linux nodes (FABRIC, TACC, UC, ...).
 linux:
-	GOOS=linux GOARCH=amd64 go build -ldflags '$(LDFLAGS)' -o $(BIN)/linux-amd64/grover ./cmd/grover
-	GOOS=linux GOARCH=amd64 go build -ldflags '$(LDFLAGS)' -o $(BIN)/linux-amd64/groverd ./cmd/groverd
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags '$(LDFLAGS)' -o $(BIN)/linux-amd64/grover ./cmd/grover
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags '$(LDFLAGS)' -o $(BIN)/linux-amd64/groverd ./cmd/groverd
 
 # Unit + in-process integration tests (they bind loopback sockets).
 test:

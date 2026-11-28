@@ -1,0 +1,486 @@
+"""Reserve and configure the Grover FABRIC L2STS triangle (no transfers started)."""
+import argparse
+from datetime import datetime, timedelta, timezone
+import fcntl
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import deploy as grover_deploy
+
+ROOT = Path(__file__).resolve().parents[1]
+MIN_SCHEDULE_DELAY_HOURS = 1.05
+DEFAULT_SLICE_NAME = "grover-l2sts-triangle"
+GROVERD_PORT = grover_deploy.CONTROL_PORT
+FIRST_TUNNEL_PORT = grover_deploy.FIRST_TUNNEL_PORT
+SSH_CONFIG_DIR = ROOT / "fabric"
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def reservation_window(profile, reference=None):
+    lease = float(profile["lease_hours"])
+    delay = float(profile["start_delay_hours"])
+    if not math.isfinite(lease) or lease <= 0 or not lease.is_integer():
+        raise ValueError("Use a positive whole-number lease_hours value (FABRIC lifetime is in hours).")
+    if not math.isfinite(delay) or delay < MIN_SCHEDULE_DELAY_HOURS:
+        raise ValueError(
+            "FABRIC scheduled reservations require start_delay_hours >= "
+            f"{MIN_SCHEDULE_DELAY_HOURS:.2f} (63 minutes)."
+        )
+    start = (reference or now()) + timedelta(hours=delay)
+    return start, start + timedelta(hours=lease)
+
+
+def reservation_windows(profile, reference=None):
+    start, end = reservation_window(profile, reference)
+    scan = profile.get("window_scan", {})
+    count = scan.get("count", 1)
+    step = float(scan.get("step_hours", 3))
+    if type(count) is not int or not 1 <= count <= 24 or not math.isfinite(step) or step <= 0:
+        raise ValueError("window_scan requires count 1-24 and positive finite step_hours.")
+    return [(start + timedelta(hours=index * step), end + timedelta(hours=index * step))
+            for index in range(count)]
+
+
+def save_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, default=str) + "\n")
+    temporary.replace(path)
+
+
+def load_manager(config):
+    from fabrictestbed_extensions.fablib.fablib import FablibManager
+
+    settings = json.loads(Path(config).expanduser().read_text())
+    for field in ("fabric_rc", "token_location"):
+        settings[field] = str(Path(settings[field]).expanduser().resolve(strict=True))
+    return FablibManager(**{key: settings[key] for key in
+                           ("fabric_rc", "token_location", "project_id", "bastion_username")})
+
+
+def eligible_workers(records, profile):
+    vm = profile["vm"]
+    if vm["nic_model"] != "NIC_Basic":
+        raise ValueError("The triangle requires shared NIC_Basic interfaces.")
+    if not (0 < vm["min_cores"] <= vm["cores"] <= 64
+            and 0 < vm["min_ram_gb"] <= vm["ram_gb"] <= 206
+            and vm["disk_gb"] >= 40):
+        raise ValueError("Invalid VM limits; require at least 40 GB disk.")
+    candidates = []
+    for record in records:
+        free = {field: float(record[field]) for field in
+                ("cores_available", "ram_available", "disk_available", "nic_basic_available")}
+        if not all(math.isfinite(value) for value in free.values()):
+            continue
+        if (str(record["state"]).lower() == "active"
+                and free["cores_available"] >= vm["min_cores"]
+                and free["ram_available"] >= vm["min_ram_gb"]
+                and free["disk_available"] >= vm["disk_gb"]
+                and free["nic_basic_available"] >= 2):
+            candidates.append(dict(record,
+                site=record["name"].split("-")[0].upper(),
+                requested_cores=min(vm["cores"], int(free["cores_available"])),
+                requested_ram_gb=min(vm["ram_gb"], int(free["ram_available"])),
+                requested_disk_gb=vm["disk_gb"]))
+    return sorted(candidates, key=lambda worker: (
+        -worker["requested_cores"], -worker["requested_ram_gb"], worker["name"]))
+
+
+def select_workers(records, profile):
+    regions = profile["region_candidates"]
+    if not isinstance(regions, dict) or len(regions) < 2:
+        raise ValueError("Configure at least two nonempty site/region groups.")
+    for name, sites in regions.items():
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9-]+", name)
+                or not isinstance(sites, list) or not sites
+                or any(not isinstance(site, str) or not re.fullmatch(r"[A-Z0-9]+", site) for site in sites)):
+            raise ValueError("Use safe group names and nonempty lists of uppercase site codes.")
+    candidates = eligible_workers(records, profile)
+    workers = {}
+    for name, sites in regions.items():
+        for site in sites:
+            matches = [worker for worker in candidates if worker["site"] == site
+                       and site not in {chosen["site"] for chosen in workers.values()}]
+            if matches:
+                workers[name] = matches[0]
+                break
+    return workers
+
+
+def find_capacity_window(manager, profile):
+    select_workers([], profile)
+    best = None
+    for start, end in reservation_windows(profile):
+        workers = select_workers(inventory_for_window(manager, start, end), profile)
+        if best is None or len(workers) > len(best[2]):
+            best = (start, end, workers)
+        if len(workers) == len(profile["region_candidates"]):
+            return start, end, workers
+    return best
+
+
+def watch_capacity(manager, profile, state_path, name, interval, timeout_hours):
+    reservation_windows(profile)
+    validate_profile(profile)
+    select_workers([], profile)
+    deadline = time.monotonic() + timeout_hours * 3600
+    while time.monotonic() < deadline:
+        try:
+            start, end, workers = find_capacity_window(manager, profile)
+        except Exception as error:
+            print(now().isoformat(), "Inventory query failed:", type(error).__name__,
+                  "— retrying; no submission attempted.", flush=True)
+        else:
+            if len(workers) == len(profile["region_candidates"]):
+                print("Reservation window:", start.isoformat(), "to", end.isoformat(), flush=True)
+                print("Reserving:", {name: (worker["site"], worker["requested_cores"],
+                                           worker["requested_ram_gb"])
+                                     for name, worker in workers.items()}, flush=True)
+                return reserve(manager, profile, workers, start, end, state_path, name)
+            print(now().isoformat(), "Unavailable regions:",
+                  sorted(set(profile["region_candidates"]) - set(workers)),
+                  "in best checked window", start.isoformat(), "— nothing reserved", flush=True)
+        time.sleep(min(interval, max(0, deadline - time.monotonic())))
+    raise RuntimeError("Watcher timed out; no reservation submitted.")
+
+
+def inventory_for_window(manager, start, end):
+    result = manager.list_hosts(output="json", quiet=True, pretty_names=False,
+                                update=True, start=start, end=end)
+    records = json.loads(result) if isinstance(result, str) else result
+    if not isinstance(records, list):
+        raise RuntimeError("FABRIC returned invalid host inventory, not zero availability.")
+    return records
+
+
+def reserve(manager, profile, workers, start, end, state_path, name):
+    lease_hours = (end - start).total_seconds() / 3600
+    if lease_hours <= 0 or not lease_hours.is_integer():
+        raise ValueError("Reservation window must span a positive whole number of hours.")
+    if Path(state_path).exists():
+        raise RuntimeError("Reservation state already exists; resume instead of submitting again.")
+    if any(existing.get_name() == name for existing in manager.get_slices()):
+        raise RuntimeError(f"Slice {name} already exists. Reconcile it before reserving again.")
+    regions = profile["region_candidates"]
+    if (set(workers) != set(regions)
+            or len({worker["site"] for worker in workers.values()}) != len(regions)
+            or any(worker["site"] not in regions[node_name] for node_name, worker in workers.items())):
+        raise ValueError("All configured groups must have distinct eligible sites before reserving.")
+    survey = manager.new_slice(name=name)
+    validate_profile(profile)
+    interfaces = {}
+    for node_name, worker in workers.items():
+        node = survey.add_node(name=node_name, site=worker["site"], host=worker["name"],
+                               image=profile["vm"]["image"], cores=worker["requested_cores"],
+                               ram=worker["requested_ram_gb"], disk=worker["requested_disk_gb"])
+        for setting, value in HOST_SYSCTLS.items():
+            node.add_post_boot_execute(f"sudo sysctl -w {setting}='{value}'")
+        for number in (1, 2):
+            interfaces[node_name, number] = node.add_component(
+                model="NIC_Basic", name=f"grover-nic-{number}").get_interfaces()[0]
+    for link in LINKS:
+        ends = [interfaces[node_name, number] for node_name, number, _ in link["ends"]]
+        # The interfaces must belong to the network before fablib can assign
+        # addresses from its subnet.
+        survey.add_l2network(name=link["name"], interfaces=ends, type="L2STS",
+                             subnet=ipaddress.IPv4Network(link["subnet"]))
+        for interface, (_, _, address) in zip(ends, link["ends"]):
+            interface.set_mode("config")
+            interface.set_ip_addr(ipaddress.IPv4Address(address))
+    state = dict(status="submitting", slice_name=name, requested_start=start.isoformat(),
+                 requested_end=end.isoformat(), workers=workers, profile=profile)
+    save_json(state_path, state)
+    try:
+        slice_id = survey.submit(wait=False, progress=False, validate=True,
+                                 lease_start_time=start, lease_end_time=end,
+                                 lease_in_hours=int(lease_hours))
+    except Exception as error:
+        status_code = getattr(error, "status_code", None)
+        state["error"] = str(error)
+        if isinstance(status_code, int) and 400 <= status_code < 500:
+            state["status"] = "rejected"
+            rejected_path = Path(state_path).with_name(
+                Path(state_path).stem + ".rejected.json"
+            )
+            save_json(rejected_path, state)
+            Path(state_path).unlink(missing_ok=True)
+        else:
+            state["status"] = "submission_uncertain"
+            save_json(state_path, state)
+        raise
+    state.update(status="reserved", slice_id=slice_id)
+    save_json(state_path, state)
+    return state
+
+
+
+HOST_SYSCTLS = {
+    "net.core.rmem_max": 536870912,
+    "net.core.wmem_max": 536870912,
+    "net.ipv4.tcp_rmem": "4096 87380 536870912",
+    "net.ipv4.tcp_wmem": "4096 65536 536870912",
+    "net.ipv4.tcp_congestion_control": "bbr",
+    "net.ipv4.tcp_mtu_probing": 1,
+    "net.core.default_qdisc": "fq",
+}
+
+LINKS = [
+    {"name": "grover-l2sts-ab", "subnet": "192.168.100.0/30", "ends": [("grover-a", 1, "192.168.100.1"), ("grover-b", 1, "192.168.100.2")]},
+    {"name": "grover-l2sts-ar", "subnet": "192.168.101.0/30", "ends": [("grover-a", 2, "192.168.101.1"), ("grover-relay", 1, "192.168.101.2")]},
+    {"name": "grover-l2sts-rb", "subnet": "192.168.102.0/30", "ends": [("grover-relay", 2, "192.168.102.1"), ("grover-b", 2, "192.168.102.2")]},
+]
+
+
+def validate_profile(profile):
+    if set(profile["region_candidates"]) != {"grover-a", "grover-relay", "grover-b"}:
+        raise ValueError("Triangle needs grover-a, grover-relay and grover-b groups.")
+    reservation_windows(profile)
+    select_workers([], profile)
+
+
+def public_keys(text):
+    """(type, key) pairs from known_hosts or ssh-keyscan output."""
+    rows = [line.split() for line in text.splitlines() if not line.startswith(("#", "@"))]
+    return {(row[1], row[2]) for row in rows if len(row) >= 3}
+
+
+def trusted_bastion_address(host):
+    """A bastion server whose host key known_hosts already trusts, else None.
+
+    The FABRIC bastion name resolves to several servers with different host
+    keys, so connecting by name fails on whichever ones were never recorded.
+    ssh still verifies the key (HostKeyAlias); this only chooses the server.
+    """
+    def output(*command):
+        try:
+            return subprocess.run(command, capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+    trusted = public_keys(output("ssh-keygen", "-F", host))
+    if not trusted:
+        return None
+    try:
+        records = socket.getaddrinfo(host, 22, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return None
+    for address in sorted({record[4][0] for record in records}):
+        offered = public_keys(output("ssh-keyscan", "-T", "5", address))
+        if offered and offered <= trusted:
+            return address
+    return None
+
+
+def write_ssh_config(manager, survey):
+    """Write an ssh config for the slice; node names become ssh hosts."""
+    lines = ["# Generated by survey.py", "LogLevel ERROR", "", "Host bastion",
+             f"  HostName {trusted_bastion_address(manager.get_bastion_host()) or manager.get_bastion_host()}",
+             f"  HostKeyAlias {manager.get_bastion_host()}",
+             f"  User {manager.get_bastion_username()}",
+             f'  IdentityFile "{manager.get_bastion_key_location()}"',
+             "  IdentitiesOnly yes", ""]
+    for node in survey.get_nodes():
+        if node.get_management_ip():
+            lines += [f"Host {node.get_name()}",
+                      f"  HostName {node.get_management_ip()}",
+                      f"  User {node.get_username() or 'ubuntu'}",
+                      f'  IdentityFile "{node.get_private_key_file()}"',
+                      "  IdentitiesOnly yes", "  StrictHostKeyChecking accept-new",
+                      "  ServerAliveInterval 30", "  ProxyJump bastion", ""]
+    path = SSH_CONFIG_DIR / f"{survey.get_name()}.ssh"
+    path.write_text("\n".join(lines))
+    path.chmod(0o600)
+    return path
+
+
+def ssh_command(config, name, options=()):
+    return shlex.join(["ssh", "-F", str(config), *options, name])
+
+
+def print_ssh(manager, slice_id=None, slice_name=None):
+    """Discover the slice's nodes and print short ssh commands for each one."""
+    survey = (manager.get_slice(slice_id=slice_id) if slice_id
+              else manager.get_slice(name=slice_name))
+    config = write_ssh_config(manager, survey)
+    if config.is_relative_to(Path.cwd()):
+        config = config.relative_to(Path.cwd())
+    print(f"\n{survey.get_name()}: {survey.get_state()}, lease ends {survey.get_lease_end()}\n")
+    ready, missing = [], []
+    for node in sorted(survey.get_nodes(), key=lambda node: node.get_name()):
+        name, ip = node.get_name(), node.get_management_ip()
+        print(f"  {name:<13}{node.get_site():<6}{node.get_reservation_state() or '-':<9}{ip or 'no management IP yet'}")
+        (ready if ip else missing).append(name)
+        if not ip and node.get_error_message():
+            print("   ", node.get_error_message())
+    print("\nLog in:")
+    for name in ready:
+        print(" ", ssh_command(config, name))
+    print("\nForward groverd control ports to this machine:")
+    for offset, name in enumerate(sorted(ready + missing)):
+        if name in ready:
+            forward = f"{FIRST_TUNNEL_PORT + offset}:127.0.0.1:{GROVERD_PORT}"
+            print(" ", ssh_command(config, name, ("-fNL", forward)))
+    print(f"\nCopy files:\n  scp -F {shlex.quote(str(config))} FILE NODE:")
+    return 2 if missing else 0
+
+
+def configure_interface(node, device, address, prefix):
+    """Idempotently set a link's address and jumbo MTU, failing on any error."""
+    if not device:
+        raise RuntimeError(f"No OS interface found for {address} on {node.get_name()}.")
+    device = shlex.quote(device)
+    stdout, stderr = node.execute(
+        f"sudo ip link set dev {device} mtu 9000 up"
+        f" && sudo ip addr replace {address}/{prefix} dev {device}"
+        " && echo GROVER_LINK_OK", quiet=True)
+    if "GROVER_LINK_OK" not in stdout:
+        raise RuntimeError(f"Configuring {device} on {node.get_name()} failed: {stderr.strip()}")
+
+
+def configure(manager, state_path, interval):
+    state = json.loads(state_path.read_text())
+    if not state.get("slice_id"):
+        raise RuntimeError("Submission outcome uncertain; reconcile in FABRIC portal before retrying.")
+    validate_profile(state["profile"])
+    survey = manager.get_slice(slice_id=state["slice_id"])
+    while now() < datetime.fromisoformat(state["requested_end"]):
+        survey.update()
+        if survey.is_dead_or_closing():
+            raise RuntimeError(f"Slice is {survey.get_state()}; state retained.")
+        if survey.isReady():
+            break
+        print("Waiting for activation:", survey.get_state(), flush=True)
+        time.sleep(interval)
+    else:
+        raise RuntimeError("Reservation expired; no replacement submitted.")
+    survey.wait_ssh(timeout=300, progress=False)
+    if not state.get("post_boot_configured"):
+        survey.post_boot_config()
+        state["post_boot_configured"] = True
+        save_json(state_path, state)
+    ssh_config = write_ssh_config(manager, survey)
+    endpoints = {}
+    for name, worker in state["workers"].items():
+        node = survey.get_node(name=name)
+        if node.get_site() != worker["site"] or node.get_host() != worker["name"]:
+            raise RuntimeError(f"Unexpected placement for {name}")
+        endpoints[name] = dict(site=node.get_site(), host=node.get_host(),
+            management_ip=str(node.get_management_ip()), username=node.get_username(),
+            identity_file=node.get_private_key_file(), ssh_command=ssh_command(ssh_config, name),
+            data_interfaces={})
+    for link in LINKS:
+        for name, number, address in link["ends"]:
+            interface = survey.get_node(name=name).get_interface(network_name=link["name"])
+            configure_interface(survey.get_node(name=name), interface.get_device_name(),
+                                address, ipaddress.IPv4Network(link["subnet"]).prefixlen)
+            endpoints[name]["data_interfaces"][link["name"]] = address
+    save_json(state_path.parent / "endpoints.json", endpoints)
+    # Check both directions of every link, including jumbo-frame delivery.
+    checks = []
+    for link in LINKS:
+        for source, destination in (link["ends"], list(reversed(link["ends"]))):
+            name, _, source_ip = source
+            target = destination[2]
+            stdout, stderr = survey.get_node(name=name).execute(
+                f"ping -I {source_ip} -M do -s 8972 -c 3 -W 3 {target} "
+                "; result=$?; echo GROVER_VERIFY_EXIT=$result", quiet=True)
+            checks.append(dict(source=name, target=target, stdout=stdout, stderr=stderr,
+                               success="GROVER_VERIFY_EXIT=0" in stdout))
+    save_json(state_path.parent / "verification.json", checks)
+    if not all(check["success"] for check in checks):
+        raise RuntimeError("Link verification failed; inspect verification.json and rerun setup.")
+    state["status"] = "ready"
+    save_json(state_path, state)
+    print("Network ready. SSH and per-link addresses:", state_path.parent / "endpoints.json")
+    for name, endpoint in endpoints.items():
+        print(name, endpoint["ssh_command"])
+    return ssh_config
+
+
+def existing_ssh_config(slice_name, state_path):
+    """The config written by ssh/setup; using it needs no FABRIC token."""
+    if not slice_name and state_path.exists():
+        slice_name = json.loads(state_path.read_text()).get("slice_name")
+    config = SSH_CONFIG_DIR / f"{slice_name or DEFAULT_SLICE_NAME}.ssh"
+    if not config.exists():
+        raise SystemExit(f"{config} not found; run `survey.py ssh --slice-name NAME` first.")
+    return config
+
+
+def bring_up(ssh_config, install=True):
+    """Deploy groverd everywhere, connect this machine, and prepare every route."""
+    if install:
+        grover_deploy.deploy(ssh_config, HOST_SYSCTLS)
+    cli, ports = grover_deploy.connect(ssh_config)
+    grover_deploy.prepare_routes(cli, grover_deploy.routes("grover-a", "grover-relay", "grover-b"))
+    print(f"\nUse:  bin/grover --config {cli.relative_to(ROOT)} ...")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["check", "watch", "setup", "ssh", "deploy", "connect"])
+    parser.add_argument("--config", type=Path, default=Path(os.environ.get(
+        "GROVER_FABRIC_CONFIG", str(ROOT / "fabric/fabric.local.json"))))
+    parser.add_argument("--profile", type=Path, default=ROOT / "fabric/triangle.json")
+    parser.add_argument("--state", type=Path)
+    parser.add_argument("--slice-name")
+    parser.add_argument("--no-deploy", action="store_true",
+                        help="watch/setup: stop after the network is verified")
+    parser.add_argument("--interval", type=int, default=60)
+    parser.add_argument("--timeout-hours", type=float, default=168)
+    args = parser.parse_args()
+    if args.interval < 30 or not math.isfinite(args.timeout_hours) or args.timeout_hours <= 0:
+        parser.error("Use interval >=30 and a positive finite timeout-hours.")
+    state_path = args.state or ROOT / "experiments/fabric_triangle/reservation.json"
+    if args.action == "ssh":
+        # An explicit --slice-name wins; otherwise use the recorded slice.
+        slice_id = None
+        if not args.slice_name and state_path.exists():
+            slice_id = json.loads(state_path.read_text()).get("slice_id")
+        try:
+            return print_ssh(load_manager(args.config), slice_id,
+                             args.slice_name or DEFAULT_SLICE_NAME)
+        except Exception as error:
+            if "Token" in str(error):
+                parser.exit(1, f"FABRIC token rejected; download a new one to the token_location in {args.config}.\n{error}\n")
+            raise
+    if args.action in ("deploy", "connect"):
+        bring_up(existing_ssh_config(args.slice_name, state_path), args.action == "deploy")
+        return 0
+    profile = json.loads(args.profile.read_text())
+    validate_profile(profile)
+    manager = load_manager(args.config)
+    if args.action == "check":
+        start, end, workers = find_capacity_window(manager, profile)
+        missing = sorted(set(profile["region_candidates"]) - set(workers))
+        print(json.dumps(dict(window_start=start.isoformat(), window_end=end.isoformat(),
+            selected=workers, missing_nodes=missing), indent=2))
+        return 2 if missing else 0
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with state_path.with_suffix(".lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not state_path.exists():
+            if args.action == "setup":
+                parser.error("No reservation state; run watch first.")
+            watch_capacity(manager, profile, state_path, args.slice_name or DEFAULT_SLICE_NAME,
+                           args.interval, args.timeout_hours)
+        ssh_config = configure(manager, state_path, args.interval)
+    if not args.no_deploy:
+        bring_up(ssh_config)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

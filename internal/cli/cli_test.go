@@ -150,41 +150,95 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatalf("direct transfer result: %v", err)
 	}
 
-	// Route through a relay, prepared once, used twice.
-	env.must("route", "put", "r1", "--source", "src", "--destination", "dst", "--via", "relay", "--protocol", "udp")
-	if out := env.must("route", "list"); !strings.Contains(out, relay) || !strings.Contains(out, "udp") {
-		t.Fatalf("route list:\n%s", out)
+	// One route through a relay serves both directions and both protocols, and
+	// opens itself on first use.
+	env.must("route", "put", "via-relay", "--between", "src,dst", "--via", "relay")
+	out = env.must("route", "list")
+	if !strings.Contains(out, "src <-> relay <-> dst") || strings.Contains(out, relay) {
+		t.Fatalf("route list should show node names, not addresses:\n%s", out)
 	}
-	env.must("route", "prepare", "r1")
-	env.must("transfer", "--route", "r1", "-P", "2", srcDir, dstDir+"/routed")
-	env.must("transfer", "--route", "r1", "synthetic://5000/gen/zeros.bin", dstDir+"/routed")
-	if b, err := os.ReadFile(filepath.Join(dstDir, "routed", "gen", "zeros.bin")); err != nil || len(b) != 5000 {
-		t.Fatalf("routed synthetic: %v", err)
+	if out := env.must("route", "status"); !strings.Contains(out, "nothing open") {
+		t.Fatalf("status of an unused route:\n%s", out)
 	}
-	status := env.must("route", "status", "r1")
-	if !strings.Contains(status, "hop 1") || !strings.Contains(status, "ready") {
+	env.must("transfer", "--route", "via-relay", "-P", "2", "src:"+srcDir, "dst:"+dstDir+"/fwd")
+	env.must("transfer", "--route", "via-relay", "--protocol", "udp", "dst:"+dstDir+"/fwd", "src:"+dstDir+"/back")
+	for _, f := range []string{"fwd/a.bin", "back/a.bin"} {
+		if b, err := os.ReadFile(filepath.Join(dstDir, f)); err != nil || len(b) != 100_000 {
+			t.Fatalf("%s: %v", f, err)
+		}
+	}
+	count := func() int { return strings.Count(env.must("route", "status"), "ready") }
+	if n := count(); n != 2 {
+		t.Fatalf("want one open session per direction used, got %d", n)
+	}
+	env.must("transfer", "--route", "via-relay", "src:synthetic://5000/gen/zeros.bin", "dst:"+dstDir+"/fwd")
+	if n := count(); n != 2 {
+		t.Fatalf("a repeat transfer should reuse its session, got %d", n)
+	}
+	env.must("route", "prepare", "via-relay", "--protocol", "tcp,udp")
+	if n := count(); n != 4 {
+		t.Fatalf("prepare should fill in the missing sessions, got %d", n)
+	}
+	status := env.must("route", "status", "via-relay")
+	if !strings.Contains(status, "relay forwards 127.0.0.1:") || !strings.Contains(status, "dst -> src") {
 		t.Fatalf("route status:\n%s", status)
 	}
 
-	// Conflicting flags are errors, not silently ignored.
-	if _, err := env.run("transfer", "--route", "r1", "--protocol", "tcp", srcDir, dstDir); err == nil {
-		t.Fatal("--protocol with --route should be rejected")
+	// Mistakes are errors that say what is wrong.
+	for want, args := range map[string][]string{
+		"part of the route":         {"transfer", "--route", "via-relay", "--via", "relay", "src:/x", "dst:/y"},
+		"src <-> relay <-> dst":     {"transfer", "--route", "via-relay", "src:/x", "relay:/y"},
+		"is not an end":             {"route", "prepare", "via-relay", "--from", "relay"},
+		"exactly two nodes":         {"route", "put", "bad", "--between", "src"},
+		"must be different nodes":   {"route", "put", "bad", "--between", "src,src"},
+		"dialer must be one of the": {"route", "put", "bad", "--between", "src,dst", "--dialer", "relay"},
+	} {
+		if out, err := env.run(args...); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%v: want error containing %q, got %v\n%s", args, want, err, out)
+		}
 	}
 
-	// Jobs and history are visible from the CLI.
-	jobs := env.must("job", "list", "--route", "r1")
-	if strings.Count(jobs, "done") < 2 {
-		t.Fatalf("job list:\n%s", jobs)
+	// Jobs and history cover both ends of a route.
+	jobs := env.must("job", "list", "--route", "via-relay")
+	if strings.Count(jobs, "source") < 3 {
+		t.Fatalf("job list should include jobs sent from both ends:\n%s", jobs)
 	}
-	if out := env.must("job", "history", "list", "--node", "src"); !strings.Contains(out, "r1") {
+	env.must("transfer", "--route", "via-relay", "--job-id", "from-dst", "dst:synthetic://10/z", "src:"+dstDir+"/z")
+	if out := env.must("job", "get", "from-dst", "--route", "via-relay"); !strings.Contains(out, "source") {
+		t.Fatalf("job get by route should find the sender:\n%s", out)
+	}
+	env.must("job", "history", "get", "from-dst", "--route", "via-relay")
+	if out := env.must("job", "history", "list", "--route", "via-relay"); !strings.Contains(out, "from-dst") {
 		t.Fatalf("history list:\n%s", out)
 	}
 
-	env.must("route", "close", "r1")
-	if out := env.must("route", "status", "r1"); !strings.Contains(out, "no sessions") {
+	env.must("route", "close", "via-relay")
+	if out := env.must("route", "status"); !strings.Contains(out, "nothing open") {
 		t.Fatalf("after close:\n%s", out)
 	}
-	if _, err := env.run("transfer", "--route", "r1", srcDir, dstDir); err == nil || !strings.Contains(err.Error(), "route prepare") {
-		t.Fatalf("transfer without a session should point at route prepare, got %v", err)
+
+	// A node that must dial out can both receive and send over one route.
+	env.must("route", "put", "nat", "--between", "src,dst", "--dialer", "dst")
+	env.must("transfer", "--route", "nat", "src:synthetic://1000/in.bin", "dst:"+dstDir+"/nat")
+	env.must("transfer", "--route", "nat", "dst:synthetic://1000/out.bin", "src:"+dstDir+"/nat")
+	env.must("transfer", "--route", "nat", "--protocol", "udp", "dst:synthetic://1000/udp.bin", "src:"+dstDir+"/nat")
+	if _, err := env.run("transfer", "--route", "nat", "--protocol", "udp", "src:synthetic://1/x", "dst:"+dstDir); err == nil || !strings.Contains(err.Error(), "use tcp") {
+		t.Fatalf("udp toward the dialing node should be refused clearly, got %v", err)
+	}
+
+	// Queued transfers and CSV schedules run over routes too.
+	queue := filepath.Join(t.TempDir(), "queue.json")
+	env.must("schedule", "add", "via-relay", "src:synthetic://1000/q.bin", "dst:"+dstDir+"/queued", "--in", "1ns", "--queue", queue)
+	env.must("schedule", "run-pending", "--queue", queue)
+	if _, err := os.Stat(filepath.Join(dstDir, "queued", "q.bin")); err != nil {
+		t.Fatal(err)
+	}
+	csv := filepath.Join(t.TempDir(), "s.csv")
+	if err := os.WriteFile(csv, []byte("job_id,route,allocated_bytes\n1,k,1000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env.must("schedule", "run", csv, "--route-key", "k", "--route", "via-relay", "--destination", "src:"+dstDir+"/sched", "--keep-data")
+	if _, err := os.Stat(filepath.Join(dstDir, "sched", "schedule", "k", "job-1.bin")); err != nil {
+		t.Fatal(err)
 	}
 }

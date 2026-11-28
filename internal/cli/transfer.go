@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -17,12 +16,12 @@ import (
 )
 
 type transferOpts struct {
-	route, sessionID, jobID string
-	protocol, connectFrom   string
-	via                     []string
-	detach, showFiles       bool
-	interval                time.Duration
-	tune                    tuningFlags
+	route, jobID          string
+	protocol, connectFrom string
+	via                   []string
+	detach, showFiles     bool
+	interval              time.Duration
+	tune                  tuningFlags
 }
 
 func transferCommand(a *app) *cobra.Command {
@@ -34,30 +33,31 @@ func transferCommand(a *app) *cobra.Command {
 		Long: `Copy files into a destination directory. A source file lands at
 <destination-dir>/<name>; a source directory's contents land under <destination-dir>/.
 
-Without --route, grover opens a temporary direct session between the source and
-destination nodes, runs the job, and closes the session. If both locations are
-on the same node, the node copies locally.
+With --route, the bytes follow a saved route. Direction comes from the nodes you
+name, so one route serves both ways. What the route needs is opened on first use
+and kept for later transfers.
 
-With --route, the job runs on a session prepared by "grover route prepare";
-paths are plain absolute paths on the route's source and destination nodes.
+Without --route, grover opens a temporary path (through --via relays if given)
+and closes it afterwards. If both locations are on the same node, the node
+copies locally.
 
 Ctrl-C detaches from a --route job (it keeps running; see "grover job watch")
-and aborts a direct job.`,
-		Example: `  grover transfer uc:/data/run1 tacc:/scratch/in/
-  grover transfer --route uc-tacc -c 8 -P 4 /data/run1 /scratch/in
-  grover transfer --protocol udp uc:synthetic://10737418240/10g.bin tacc:/scratch/
-  grover transfer /data/a.bin /data/copies/          # local copy on the default node`,
+and aborts a one-off job.`,
+		Example: `  grover transfer uc:/data/run1 tacc:/scratch/in
+  grover transfer --via dall uc:/data/run1 tacc:/scratch/in
+  grover transfer --route uc-tacc -P 8 uc:/data/run1 tacc:/scratch/in
+  grover transfer --route uc-tacc --protocol udp tacc:/scratch/out uc:/data/in
+  grover transfer uc:synthetic://10737418240/10g.bin tacc:/scratch/`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error { return runTransfer(cmd, a, o, args) },
 	}
 	f := cmd.Flags()
-	f.StringVarP(&o.route, "route", "r", "", "run over a prepared session of this route")
-	f.StringVar(&o.sessionID, "session-id", "", "with --route: use this session (default: newest idle)")
+	f.StringVarP(&o.route, "route", "r", "", "send over this saved route")
 	f.StringVar(&o.jobID, "job-id", "", "job id (default: generated)")
-	f.StringVar(&o.protocol, "protocol", "tcp", "direct only: data protocol tcp|udp")
-	f.StringVar(&o.connectFrom, "connect-from", "source", "direct only: which side dials, source|destination")
-	f.StringSliceVar(&o.via, "via", nil, "direct only: relay nodes, source to destination")
-	f.BoolVarP(&o.detach, "detach", "d", false, "start the job and return (route jobs only)")
+	f.StringVar(&o.protocol, "protocol", "tcp", "data protocol: tcp|udp")
+	f.StringVar(&o.connectFrom, "connect-from", "source", "one-off only: which side dials, source|destination")
+	f.StringSliceVar(&o.via, "via", nil, "one-off only: relays, in order from source to destination")
+	f.BoolVarP(&o.detach, "detach", "d", false, "start the job and return (with --route)")
 	f.BoolVar(&o.showFiles, "files", false, "print the per-file table when the job ends")
 	f.DurationVar(&o.interval, "interval", time.Second, "progress refresh interval")
 	o.tune.register(f)
@@ -70,20 +70,9 @@ func runTransfer(cmd *cobra.Command, a *app, o *transferOpts, args []string) err
 	if err != nil {
 		return err
 	}
-	var srcs []location
-	for _, raw := range args[:len(args)-1] {
-		l, err := parseLocation(raw)
-		if err != nil {
-			return err
-		}
-		srcs = append(srcs, l)
-	}
-	dst, err := parseLocation(args[len(args)-1])
+	srcs, dst, err := parseLocations(args)
 	if err != nil {
 		return err
-	}
-	if strings.HasPrefix(dst.Path, "synthetic:") {
-		return errorf("destination must be a directory path, not %s", dst.Path)
 	}
 	req := &pb.StartJobRequest{JobId: o.jobID, Destination: dst.Path, Tuning: t.PB()}
 
@@ -92,44 +81,26 @@ func runTransfer(cmd *cobra.Command, a *app, o *transferOpts, args []string) err
 		ephemeral *pb.RouteSession
 	)
 	if o.route != "" {
-		for _, name := range []string{"protocol", "connect-from", "via"} {
+		for _, name := range []string{"connect-from", "via"} {
 			if cmd.Flags().Changed(name) {
-				return errorf("--%s comes from the route definition and cannot be combined with --route", name)
+				return errorf("--%s is part of the route and cannot be combined with --route", name)
 			}
 		}
-		r, err := a.route(ctx, o.route)
-		if err != nil {
+		var spec orchestrate.Spec
+		if srcConn, spec, err = a.onRoute(ctx, o.route, srcs, dst, o.protocol); err != nil {
 			return err
 		}
-		if err := checkRouteNodes(a, r, srcs, dst); err != nil {
-			return err
-		}
-		if srcConn, err = a.conn(ctx, r.Source); err != nil {
-			return err
-		}
-		s, err := orchestrate.Pick(ctx, srcConn, r.Name, o.sessionID)
+		s, err := orchestrate.Acquire(ctx, a.pool, spec)
 		if err != nil {
 			return err
 		}
 		req.SessionId = s.SessionId
 	} else {
-		if o.sessionID != "" {
-			return errorf("--session-id requires --route")
-		}
 		if o.detach {
-			return errorf("--detach is only for --route jobs (direct sessions close when the job ends)")
+			return errorf("--detach needs --route (a one-off path closes when the job ends)")
 		}
-		srcNode := srcs[0].Node
-		for _, s := range srcs[1:] {
-			if s.Node != srcNode {
-				return errorf("all sources must be on one node (got %q and %q)", srcNode, s.Node)
-			}
-		}
-		if srcConn, err = a.conn(ctx, srcNode); err != nil {
-			return err
-		}
-		dstAddr, err := a.pool.Addr(dst.Node)
-		if err != nil {
+		var dstAddr string
+		if srcConn, dstAddr, err = a.ends(ctx, srcs, dst); err != nil {
 			return err
 		}
 		sameNode := dstAddr == srcConn.Node.Addr && len(o.via) == 0
@@ -151,7 +122,7 @@ func runTransfer(cmd *cobra.Command, a *app, o *transferOpts, args []string) err
 			req.SessionId = ephemeral.SessionId
 			defer func() {
 				if err := orchestrate.Close(context.WithoutCancel(ctx), a.pool, srcConn.Node.Addr, ephemeral.SessionId); err != nil {
-					slog.Warn("closing direct session failed", "session_id", ephemeral.SessionId, "error", err)
+					slog.Warn("closing temporary session failed", "session_id", ephemeral.SessionId, "error", err)
 				}
 			}()
 		}
@@ -186,29 +157,6 @@ func runTransfer(cmd *cobra.Command, a *app, o *transferOpts, args []string) err
 		return ctx.Err()
 	}
 	return reportFinal(a, out, srcConn, final, o.showFiles)
-}
-
-// checkRouteNodes rejects node prefixes that disagree with the route.
-func checkRouteNodes(a *app, r *pb.Route, srcs []location, dst location) error {
-	check := func(l location, want, role string) error {
-		if l.Node == "" {
-			return nil
-		}
-		addr, err := a.pool.Addr(l.Node)
-		if err != nil {
-			return err
-		}
-		if addr != want {
-			return errorf("%s %s is not on route %s's %s node (%s); with --route use plain paths", role, l, r.Name, role, want)
-		}
-		return nil
-	}
-	for _, s := range srcs {
-		if err := check(s, r.Source, "source"); err != nil {
-			return err
-		}
-	}
-	return check(dst, r.Destination, "destination")
 }
 
 // watchJob shows live progress until the job ends.

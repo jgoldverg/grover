@@ -34,20 +34,20 @@ func scheduleCommand(a *app) *cobra.Command {
 // ---------------------------------------------------------------- CSV schedules
 
 type scheduleRunOpts struct {
-	routeKey, route, destRoot string
-	limit, offset             int
-	dryRun, keepGoing, keep   bool
-	timeScale                 float64
-	tune                      tuningFlags
+	routeKey, route, dest, protocol string
+	limit, offset                   int
+	dryRun, keepGoing, keep         bool
+	timeScale                       float64
+	tune                            tuningFlags
 }
 
 func scheduleRun(a *app) *cobra.Command {
 	o := &scheduleRunOpts{}
 	cmd := &cobra.Command{
 		Use:   "run <schedule.csv>",
-		Short: "Execute schedule rows as synthetic transfers over a prepared route",
-		Long: `Each CSV row becomes one synthetic transfer of allocated_bytes over a prepared
-session of the route (prepare it first with "grover route prepare"). Rows are
+		Short: "Execute schedule rows as synthetic transfers over a route",
+		Long: `Each CSV row becomes one synthetic transfer of allocated_bytes over the route, to
+--destination from the route's other end. Rows are
 grouped by forecast slot (forecast_id x slot_duration_seconds) and each slot
 starts at its scheduled offset; rows within a slot run one after another.
 
@@ -55,7 +55,7 @@ Required columns: job_id, route, allocated_bytes.
 Optional: forecast_id, slot_duration_seconds, flow_count (streams per file), and
 anything else, which is kept as metadata.
 
-Output lands at <destination-root>/schedule/<route-key>/job-<job_id>.bin and is
+Output lands at <destination>/schedule/<route-key>/job-<job_id>.bin and is
 deleted after each row unless --keep-data is set.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error { return runScheduleCSV(cmd, a, o, args[0]) },
@@ -63,7 +63,8 @@ deleted after each row unless --keep-data is set.`,
 	f := cmd.Flags()
 	f.StringVar(&o.routeKey, "route-key", "", "schedule route key to execute (rows whose 'route' column matches)")
 	f.StringVar(&o.route, "route", "", "Grover route to run on (default: the route key)")
-	f.StringVar(&o.destRoot, "destination-root", "", "destination directory on the route's destination node")
+	f.StringVar(&o.dest, "destination", "", "where to write, as node:/dir; the route's other end sends")
+	f.StringVar(&o.protocol, "protocol", "tcp", "data protocol: tcp|udp")
 	f.IntVar(&o.limit, "limit", 0, "maximum matching rows (0 = all)")
 	f.IntVar(&o.offset, "offset", 0, "skip this many matching rows")
 	f.BoolVar(&o.dryRun, "dry-run", false, "print the plan without starting jobs")
@@ -96,8 +97,9 @@ func runScheduleCSV(cmd *cobra.Command, a *app, o *scheduleRunOpts, csvPath stri
 	if o.routeKey == "" {
 		return errorf("--route-key is required")
 	}
-	if o.destRoot == "" || !strings.HasPrefix(o.destRoot, "/") {
-		return errorf("--destination-root must be an absolute directory on the destination node")
+	dst, err := parseLocation(o.dest)
+	if err != nil || dst.Node == "" {
+		return errorf("--destination must be node:/absolute/dir")
 	}
 	if o.timeScale < 0 {
 		return errorf("--time-scale must be >= 0")
@@ -124,14 +126,23 @@ func runScheduleCSV(cmd *cobra.Command, a *app, o *scheduleRunOpts, csvPath stri
 		routeName = o.routeKey
 	}
 	var (
-		r   *pb.Route
-		src *client.Conn
+		spec orchestrate.Spec
+		src  *client.Conn
 	)
 	if !o.dryRun {
-		if r, err = a.route(ctx, routeName); err != nil {
+		r, err := a.route(ctx, routeName)
+		if err != nil {
 			return err
 		}
-		if src, err = a.conn(ctx, r.Source); err != nil {
+		dstAddr, err := a.pool.Addr(dst.Node)
+		if err != nil {
+			return err
+		}
+		sender := r.A
+		if dstAddr == r.A {
+			sender = r.B
+		}
+		if src, spec, err = a.onRoute(ctx, routeName, []location{{Node: sender}}, dst, o.protocol); err != nil {
 			return err
 		}
 	}
@@ -150,11 +161,11 @@ func runScheduleCSV(cmd *cobra.Command, a *app, o *scheduleRunOpts, csvPath stri
 			if row.FlowCount > 0 {
 				t.Parallelism = uint32(row.FlowCount)
 			}
-			fmt.Fprintf(out, "  row %s: %s, parallelism %d -> %s/%s\n", row.JobID, formatBytes(row.AllocatedBytes), t.Parallelism, o.destRoot, rel)
+			fmt.Fprintf(out, "  row %s: %s, parallelism %d -> %s/%s\n", row.JobID, formatBytes(row.AllocatedBytes), t.Parallelism, dst.Path, rel)
 			if o.dryRun {
 				continue
 			}
-			if err := runScheduleRow(ctx, a, out, r, src, row, rel, o, t); err != nil {
+			if err := runScheduleRow(ctx, a, out, spec, src, row, path.Join(dst.Path, rel), rel, dst.Path, o.keep, t); err != nil {
 				failed++
 				fmt.Fprintf(out, "  row %s FAILED: %v\n", row.JobID, err)
 				if !o.keepGoing {
@@ -169,14 +180,14 @@ func runScheduleCSV(cmd *cobra.Command, a *app, o *scheduleRunOpts, csvPath stri
 	return nil
 }
 
-func runScheduleRow(ctx context.Context, a *app, out io.Writer, r *pb.Route, src *client.Conn, row scheduleRow, rel string, o *scheduleRunOpts, t tuning.Tuning) error {
-	s, err := orchestrate.Pick(ctx, src, r.Name, "")
+func runScheduleRow(ctx context.Context, a *app, out io.Writer, spec orchestrate.Spec, src *client.Conn, row scheduleRow, file, rel, dir string, keep bool, t tuning.Tuning) error {
+	s, err := orchestrate.Acquire(ctx, a.pool, spec)
 	if err != nil {
 		return err
 	}
 	jobID := fmt.Sprintf("schedule-%s-%s-%d", transfer.SafeName(row.RouteKey), transfer.SafeName(row.JobID), time.Now().Unix())
 	job, err := src.Transfers.StartJob(ctx, &pb.StartJobRequest{
-		JobId: jobID, SessionId: s.SessionId, Destination: o.destRoot,
+		JobId: jobID, SessionId: s.SessionId, Destination: dir,
 		Sources: []string{transfer.SyntheticSource(row.AllocatedBytes, rel)}, Tuning: t.PB(),
 	})
 	if err != nil {
@@ -188,9 +199,9 @@ func runScheduleRow(ctx context.Context, a *app, out io.Writer, r *pb.Route, src
 	}
 	fmt.Fprintf(out, "  row %s: job %s %s in %s (%s)\n", row.JobID, final.JobId, stateName(final.State),
 		formatDuration(jobElapsed(final)), formatRate(final.AverageBps))
-	if !o.keep {
-		if dst, err := a.conn(ctx, r.Destination); err == nil {
-			if _, err := dst.Transfers.DeletePath(ctx, &pb.DeletePathRequest{Path: path.Join(o.destRoot, rel)}); err != nil {
+	if !keep {
+		if dst, err := a.conn(ctx, spec.Destination); err == nil {
+			if _, err := dst.Transfers.DeletePath(ctx, &pb.DeletePathRequest{Path: file}); err != nil {
 				fmt.Fprintf(out, "  row %s: cleanup failed: %v\n", row.JobID, err)
 			}
 		}

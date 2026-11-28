@@ -69,6 +69,23 @@ message Stats {
   double average_bps = 6;
 }
 
+// ---------------------------------------------------------------- nodes
+
+message NodeInfo {
+  // Configured override; when set it is the only address peers may dial.
+  string data_advertise_host = 1;
+  // Addresses data sockets are reachable on, as CIDR (e.g. 192.168.100.1/30).
+  repeated string data_prefixes = 2;
+}
+
+message ProbeRequest { DataProtocol protocol = 1; DataEndpoint target = 2; }
+
+service NodeControl {
+  rpc GetInfo(Empty) returns (NodeInfo);
+  // Probe checks, from this node, that a Grover data endpoint answers at target.
+  rpc Probe(ProbeRequest) returns (Empty);
+}
+
 // ---------------------------------------------------------------- relays
 
 message Forward {
@@ -106,17 +123,18 @@ service RelayControl {
 
 // ---------------------------------------------------------------- routes
 
-// Route is a named network path. source/destination/via are groverd control
-// addresses (host:port). Routes never carry file paths.
+// Route is a named, two-way network path between nodes a and b. Addresses are
+// groverd control addresses. Direction and protocol belong to each transfer.
 message Route {
   string name = 1;
-  string source = 2;
-  string destination = 3;
-  repeated string via = 4; // ordered from source toward destination
-  DataProtocol protocol = 5;
-  ConnectionOrigin connect_from = 6;
-  int64 created_at_unix_nano = 7;
-  int64 updated_at_unix_nano = 8;
+  string a = 2;
+  string b = 3;
+  repeated string via = 4; // relays, ordered from a to b
+  // The only end that can open connections (a or b), e.g. behind NAT. Empty:
+  // whichever end is sending.
+  string dialer = 5;
+  int64 created_at_unix_nano = 6;
+  int64 updated_at_unix_nano = 7;
 }
 
 message RouteRef { string name = 1; }

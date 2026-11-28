@@ -25,6 +25,7 @@ import (
 type Conn struct {
 	Node      config.Node
 	cc        *grpc.ClientConn
+	Nodes     pb.NodeControlClient
 	Transfers pb.TransferControlClient
 	Relays    pb.RelayControlClient
 	Routes    pb.RouteControlClient
@@ -68,6 +69,7 @@ func Dial(ctx context.Context, node config.Node) (*Conn, error) {
 	}
 	return &Conn{
 		Node: node, cc: cc,
+		Nodes:     pb.NewNodeControlClient(cc),
 		Transfers: pb.NewTransferControlClient(cc),
 		Relays:    pb.NewRelayControlClient(cc),
 		Routes:    pb.NewRouteControlClient(cc),
