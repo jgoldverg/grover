@@ -16,16 +16,23 @@
   },
   "region_candidates": {
     "grover-a": [
-      "LOSA"
+      "LOSA",
+      "UCSD",
+      "SRI"
     ],
     "grover-relay": [
       "DALL",
       "SALT",
       "KANS",
-      "UTAH"
+      "UTAH",
+      "TACC"
     ],
     "grover-b": [
-      "NEWY"
+      "NEWY",
+      "WASH",
+      "MAX",
+      "MASS",
+      "ATLA"
     ]
   }
 }

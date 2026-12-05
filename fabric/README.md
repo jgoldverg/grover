@@ -51,7 +51,9 @@ guarantee that FABRIC will accept a reservation.
 
 Defaults in `triangle.json`: SALT (`grover-a`), DALL (`grover-relay`), NEWY
 (`grover-b`); each VM has 16 cores, 64 GB RAM, 100 GB disk and two shared Basic
-NICs. The requested lease is seven days, starting 66 minutes ahead. Change
+NICs. The requested lease is seven days, starting 66 minutes ahead (FABRIC's
+minimum for a scheduled start); `watch --now` starts it immediately instead, if
+the sites have room right now. Change
 `lease_hours` if a shorter experiment is sufficient. `--timeout-hours` controls
 capacity polling, not the lease or activation wait. Optional `window_scan` with
 `count` and `step_hours` scans later start windows too.

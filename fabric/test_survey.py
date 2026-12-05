@@ -47,6 +47,59 @@ class ReservationTests(unittest.TestCase):
                 survey.reserve(*args)
             self.assertEqual(sl.submit.call_count, 1)
 
+    def test_start_now_checks_current_capacity_and_submits_without_a_start(self):
+        profile = dict(self.profile, start_delay_hours=0)
+        manager = MagicMock()
+        manager.get_slices.return_value = []
+        manager.list_hosts.return_value = self.records
+        start, end, workers = survey.find_capacity_window(manager, profile)
+        self.assertEqual(manager.list_hosts.call_count, 1)
+        self.assertIsNone(manager.list_hosts.call_args.kwargs['start'])
+        with tempfile.TemporaryDirectory() as d:
+            survey.reserve(manager, profile, workers, start, end, Path(d)/'state.json', 'triangle')
+        submit = manager.new_slice.return_value.submit.call_args.kwargs
+        self.assertNotIn('lease_start_time', submit)
+        self.assertEqual(submit['lease_in_hours'], 168)
+        with self.assertRaises(ValueError):
+            survey.reservation_window(dict(self.profile, start_delay_hours=0.5))
+
+    def test_avoided_hosts_are_never_chosen(self):
+        profile = dict(self.profile, avoid_hosts=['salt-w1'])
+        self.assertNotIn('grover-a', survey.select_workers(self.records, profile))
+
+    def test_failed_slice_names_the_node_and_host(self):
+        node = MagicMock()
+        node.get_name.return_value, node.get_host.return_value = 'grover-b', 'newy-w3'
+        survey_slice = MagicMock()
+        survey_slice.get_error_messages.return_value = [
+            dict(reservation_id='r', notice='Error in creating the server ', sliver=node)]
+        self.assertEqual(survey.failure_report(survey_slice),
+                         '  grover-b on newy-w3: Error in creating the server')
+
+    def test_failed_vm_stops_the_wait_and_discard_deletes_the_slice(self):
+        node = MagicMock()
+        node.get_name.return_value, node.get_host.return_value = 'grover-relay', 'salt-w2'
+        node.get_reservation_state.return_value = 'Failed'
+        manager = MagicMock()
+        sl = manager.get_slice.return_value
+        sl.get_nodes.return_value = [node]
+        sl.is_dead_or_closing.return_value = False
+        sl.get_state.return_value = 'Configuring'
+        sl.get_error_messages.return_value = []
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/'reservation.json'
+            survey.save_json(path, dict(slice_id='s1', slice_name='x', profile=self.profile,
+                requested_start='2026-12-05T20:00:00+00:00', requested_end='2099-01-01T00:00:00+00:00'))
+            with self.assertRaises(survey.SliceFailed) as failure:
+                survey.configure(manager, path, 30)
+            self.assertEqual(failure.exception.hosts, ['salt-w2'])
+            self.assertIn('grover-relay failed on salt-w2', str(failure.exception))
+            with contextlib.redirect_stdout(io.StringIO()):
+                survey.discard(manager, path)
+            sl.delete.assert_called_once()
+            self.assertFalse(path.exists())
+            self.assertEqual(len(list(Path(d).glob('reservation.deleted-*.json'))), 1)
+
     def test_uncertain_submission_keeps_state(self):
         manager = MagicMock()
         manager.get_slices.return_value = []
@@ -163,6 +216,18 @@ class SSHTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn('no management IP yet', out)
         self.manager.get_slice.assert_called_with(slice_id='id')
+
+
+class WaitingMessageTests(unittest.TestCase):
+    def test_says_what_the_slice_waits_on(self):
+        from datetime import datetime, timedelta, timezone
+        start = datetime(2026, 12, 5, 21, 8, tzinfo=timezone.utc)
+        early = survey.waiting_message('AllocatedOK', start, start - timedelta(minutes=41, seconds=30))
+        self.assertIn('starts at 21:08 UTC (in 42 min)', early)
+        self.assertIn('booting the VMs', survey.waiting_message('AllocatedOK', start, start))
+        self.assertIn('VMs: grover-a Active', survey.waiting_message(
+            'Configuring', start, start, 'grover-a Active, grover-b Ticketed'))
+        self.assertIn('ModifyOK', survey.waiting_message('ModifyOK', start, start))
 
 
 if __name__ == '__main__':

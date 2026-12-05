@@ -28,15 +28,21 @@ def now():
     return datetime.now(timezone.utc)
 
 
+def starts_now(profile):
+    """start_delay_hours 0 asks FABRIC for an immediate slice instead of a
+    scheduled one; it only succeeds if the hosts have room right now."""
+    return float(profile["start_delay_hours"]) == 0
+
+
 def reservation_window(profile, reference=None):
     lease = float(profile["lease_hours"])
     delay = float(profile["start_delay_hours"])
     if not math.isfinite(lease) or lease <= 0 or not lease.is_integer():
         raise ValueError("Use a positive whole-number lease_hours value (FABRIC lifetime is in hours).")
-    if not math.isfinite(delay) or delay < MIN_SCHEDULE_DELAY_HOURS:
+    if not math.isfinite(delay) or (delay != 0 and delay < MIN_SCHEDULE_DELAY_HOURS):
         raise ValueError(
-            "FABRIC scheduled reservations require start_delay_hours >= "
-            f"{MIN_SCHEDULE_DELAY_HOURS:.2f} (63 minutes)."
+            "Use start_delay_hours 0 (start now) or >= "
+            f"{MIN_SCHEDULE_DELAY_HOURS:.2f} (FABRIC's 63-minute minimum for scheduled starts)."
         )
     start = (reference or now()) + timedelta(hours=delay)
     return start, start + timedelta(hours=lease)
@@ -44,7 +50,7 @@ def reservation_window(profile, reference=None):
 
 def reservation_windows(profile, reference=None):
     start, end = reservation_window(profile, reference)
-    scan = profile.get("window_scan", {})
+    scan = {} if starts_now(profile) else profile.get("window_scan", {})
     count = scan.get("count", 1)
     step = float(scan.get("step_hours", 3))
     if type(count) is not int or not 1 <= count <= 24 or not math.isfinite(step) or step <= 0:
@@ -85,6 +91,8 @@ def eligible_workers(records, profile):
                 ("cores_available", "ram_available", "disk_available", "nic_basic_available")}
         if not all(math.isfinite(value) for value in free.values()):
             continue
+        if record["name"] in profile.get("avoid_hosts", ()):
+            continue
         if (str(record["state"]).lower() == "active"
                 and free["cores_available"] >= vm["min_cores"]
                 and free["ram_available"] >= vm["min_ram_gb"]
@@ -124,7 +132,8 @@ def find_capacity_window(manager, profile):
     select_workers([], profile)
     best = None
     for start, end in reservation_windows(profile):
-        workers = select_workers(inventory_for_window(manager, start, end), profile)
+        workers = select_workers(inventory_for_window(
+            manager, *((None, None) if starts_now(profile) else (start, end))), profile)
         if best is None or len(workers) > len(best[2]):
             best = (start, end, workers)
         if len(workers) == len(profile["region_candidates"]):
@@ -204,9 +213,13 @@ def reserve(manager, profile, workers, start, end, state_path, name):
                  requested_end=end.isoformat(), workers=workers, profile=profile)
     save_json(state_path, state)
     try:
-        slice_id = survey.submit(wait=False, progress=False, validate=True,
-                                 lease_start_time=start, lease_end_time=end,
-                                 lease_in_hours=int(lease_hours))
+        if starts_now(profile):
+            slice_id = survey.submit(wait=False, progress=False, validate=True,
+                                     lease_in_hours=int(lease_hours))
+        else:
+            slice_id = survey.submit(wait=False, progress=False, validate=True,
+                                     lease_start_time=start, lease_end_time=end,
+                                     lease_in_hours=int(lease_hours))
     except Exception as error:
         status_code = getattr(error, "status_code", None)
         state["error"] = str(error)
@@ -349,6 +362,71 @@ def configure_interface(node, device, address, prefix):
         raise RuntimeError(f"Configuring {device} on {node.get_name()} failed: {stderr.strip()}")
 
 
+def waiting_message(slice_state, start, current, nodes=""):
+    """One line saying what the slice is waiting on, for the activation loop.
+    nodes is each VM's own state, e.g. "grover-a Active, grover-b Ticketed"."""
+    at = start.astimezone(timezone.utc).strftime("%H:%M UTC")
+    if slice_state in ("Nascent", "Configuring"):
+        detail = f"; VMs: {nodes}" if nodes else ""
+        return (f"FABRIC is creating the VMs and the links between sites"
+                f" (Ticketed = waiting, Active = up){detail}")
+    if slice_state == "AllocatedOK" and current < start:
+        minutes = math.ceil((start - current).total_seconds() / 60)
+        return f"Reserved; the lease starts at {at} (in {minutes} min). Nothing to do until then"
+    if slice_state == "AllocatedOK":
+        return f"Lease started at {at}; FABRIC is booting the VMs"
+    return f"Waiting for the slice to become ready (FABRIC state: {slice_state})"
+
+
+def node_states(survey):
+    try:
+        return ", ".join(f"{node.get_name()} {node.get_reservation_state()}"
+                         for node in survey.get_nodes())
+    except Exception:  # progress text only; never stop the wait over it
+        return ""
+
+
+class SliceFailed(RuntimeError):
+    """FABRIC could not build the slice; hosts are where VMs failed."""
+    def __init__(self, message, hosts):
+        super().__init__(message)
+        self.hosts = hosts
+
+
+def discard(manager, state_path):
+    """Delete the recorded slice and set its state file aside, so the next
+    watch reserves from scratch instead of resuming it."""
+    state = json.loads(state_path.read_text())
+    if state.get("slice_id"):
+        try:
+            manager.get_slice(slice_id=state["slice_id"]).delete()
+        except Exception as error:
+            if "not found" not in str(error).lower():
+                raise
+    # A new slice may not reuse the name until FABRIC shows this one closing.
+    for _ in range(30):
+        if not any(existing.get_name() == state.get("slice_name") for existing in manager.get_slices()):
+            break
+        time.sleep(2)
+    kept = state_path.with_name(f"{state_path.stem}.deleted-{now():%Y%m%dT%H%M%S}.json")
+    state_path.replace(kept)
+    print(f"Deleted slice {state.get('slice_name')} ({state.get('slice_id')}); state kept in {kept}",
+          flush=True)
+
+
+def failure_report(survey):
+    """Which node failed, on which host, and FABRIC's reason."""
+    lines = []
+    for error in survey.get_error_messages():
+        sliver, where = error["sliver"], "slice"
+        if hasattr(sliver, "get_host"):
+            where = f"{sliver.get_name()} on {sliver.get_host()}"
+        elif hasattr(sliver, "get_name"):
+            where = sliver.get_name()
+        lines.append(f"  {where}: {error['notice'].strip()}")
+    return "\n".join(lines) or "  FABRIC gave no reason."
+
+
 def configure(manager, state_path, interval):
     state = json.loads(state_path.read_text())
     if not state.get("slice_id"):
@@ -357,16 +435,25 @@ def configure(manager, state_path, interval):
     survey = manager.get_slice(slice_id=state["slice_id"])
     while now() < datetime.fromisoformat(state["requested_end"]):
         survey.update()
-        if survey.is_dead_or_closing():
-            raise RuntimeError(f"Slice is {survey.get_state()}; state retained.")
+        failed = [node for node in survey.get_nodes() if node.get_reservation_state() == "Failed"]
+        if failed or survey.is_dead_or_closing() or survey.get_state() == "StableError":
+            raise SliceFailed(f"Slice is {survey.get_state()}"
+                              + "".join(f"; {node.get_name()} failed on {node.get_host()}"
+                                        for node in failed)
+                              + "\n" + failure_report(survey),
+                              [node.get_host() for node in failed if node.get_host()])
         if survey.isReady():
             break
-        print("Waiting for activation:", survey.get_state(), flush=True)
+        print(f"[{now():%H:%M:%S}]", waiting_message(survey.get_state(),
+              datetime.fromisoformat(state["requested_start"]), now(), node_states(survey)),
+              flush=True)
         time.sleep(interval)
     else:
         raise RuntimeError("Reservation expired; no replacement submitted.")
+    print("VMs are up. Waiting for SSH on every node", flush=True)
     survey.wait_ssh(timeout=300, progress=False)
     if not state.get("post_boot_configured"):
+        print("Running FABRIC post-boot configuration", flush=True)
         survey.post_boot_config()
         state["post_boot_configured"] = True
         save_json(state_path, state)
@@ -381,6 +468,7 @@ def configure(manager, state_path, interval):
             identity_file=node.get_private_key_file(), ssh_command=ssh_command(ssh_config, name),
             data_interfaces={})
     for link in LINKS:
+        print(f"Configuring link {link['name']}", flush=True)
         for name, number, address in link["ends"]:
             interface = survey.get_node(name=name).get_interface(network_name=link["name"])
             configure_interface(survey.get_node(name=name), interface.get_device_name(),
@@ -388,6 +476,7 @@ def configure(manager, state_path, interval):
             endpoints[name]["data_interfaces"][link["name"]] = address
     save_json(state_path.parent / "endpoints.json", endpoints)
     # Check both directions of every link, including jumbo-frame delivery.
+    print("Checking every link in both directions with jumbo pings", flush=True)
     checks = []
     for link in LINKS:
         for source, destination in (link["ends"], list(reversed(link["ends"]))):
@@ -422,14 +511,18 @@ def existing_ssh_config(slice_name, state_path):
 def bring_up(ssh_config, install=True):
     """Deploy groverd everywhere, connect this machine, and prepare every route."""
     if install:
+        print("Building grover and installing groverd on every node", flush=True)
         grover_deploy.deploy(ssh_config, HOST_SYSCTLS)
+    print("Opening control tunnels and saving CLI profiles", flush=True)
     grover_deploy.connect(ssh_config)
+    print("Preparing routes", flush=True)
     grover_deploy.prepare_routes(grover_deploy.routes("grover-a", "grover-relay", "grover-b"))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "watch", "setup", "ssh", "deploy", "connect"])
+    parser.add_argument("action", choices=["check", "watch", "setup", "ssh", "deploy", "connect",
+                                           "delete"])
     parser.add_argument("--config", type=Path, default=Path(os.environ.get(
         "GROVER_FABRIC_CONFIG", str(ROOT / "fabric/fabric.local.json"))))
     parser.add_argument("--profile", type=Path, default=ROOT / "fabric/triangle.json")
@@ -437,6 +530,15 @@ def main():
     parser.add_argument("--slice-name")
     parser.add_argument("--no-deploy", action="store_true",
                         help="watch/setup: stop after the network is verified")
+    parser.add_argument("--now", action="store_true",
+                        help="watch: start the lease now (needs free capacity now) instead of "
+                             "scheduling it start_delay_hours ahead")
+    parser.add_argument("--avoid-host", action="append", default=[], metavar="HOST",
+                        help="watch/check: never place a node on this worker, e.g. "
+                             "losa-w2.fabric-testbed.net (repeatable)")
+    parser.add_argument("--retries", type=int, default=3,
+                        help="watch: when a VM fails, delete the slice and reserve again "
+                             "away from that host, up to this many times")
     parser.add_argument("--interval", type=int, default=60)
     parser.add_argument("--timeout-hours", type=float, default=168)
     args = parser.parse_args()
@@ -459,6 +561,9 @@ def main():
         bring_up(existing_ssh_config(args.slice_name, state_path), args.action == "deploy")
         return 0
     profile = json.loads(args.profile.read_text())
+    if args.now:
+        profile["start_delay_hours"] = 0
+    profile["avoid_hosts"] = args.avoid_host
     validate_profile(profile)
     manager = load_manager(args.config)
     if args.action == "check":
@@ -470,12 +575,31 @@ def main():
     state_path.parent.mkdir(parents=True, exist_ok=True)
     with state_path.with_suffix(".lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not state_path.exists():
-            if args.action == "setup":
-                parser.error("No reservation state; run watch first.")
-            watch_capacity(manager, profile, state_path, args.slice_name or DEFAULT_SLICE_NAME,
-                           args.interval, args.timeout_hours)
-        ssh_config = configure(manager, state_path, args.interval)
+        if args.action == "delete":
+            if not state_path.exists():
+                parser.error(f"No reservation state at {state_path}.")
+            discard(manager, state_path)
+            return 0
+        retries = args.retries
+        while True:
+            if not state_path.exists():
+                if args.action == "setup":
+                    parser.error("No reservation state; run watch first.")
+                watch_capacity(manager, profile, state_path,
+                               args.slice_name or DEFAULT_SLICE_NAME,
+                               args.interval, args.timeout_hours)
+            try:
+                ssh_config = configure(manager, state_path, args.interval)
+                break
+            except SliceFailed as failure:
+                if args.action != "watch" or retries <= 0:
+                    raise
+                retries -= 1
+                print(failure, flush=True)
+                discard(manager, state_path)
+                profile["avoid_hosts"] = [*profile["avoid_hosts"], *failure.hosts]
+                print("Reserving again, avoiding:", ", ".join(profile["avoid_hosts"]) or "nothing",
+                      f"({retries} retries left)", flush=True)
     if not args.no_deploy:
         bring_up(ssh_config)
     return 0
