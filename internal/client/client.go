@@ -55,14 +55,30 @@ func Dial(ctx context.Context, node config.Node) (*Conn, error) {
 		}
 		creds = credentials.NewTLS(&tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12})
 	}
-	cc, err := grpc.NewClient(node.Addr, grpc.WithTransportCredentials(creds))
+	target, opts := node.Addr, []grpc.DialOption{grpc.WithTransportCredentials(creds)}
+	var ssh *sshDialer
+	if node.SSH.Enabled() {
+		args, err := sshArgs(node.SSH, node.Addr)
+		if err != nil {
+			return nil, fmt.Errorf("node %s: %w", node.Name, err)
+		}
+		ssh = &sshDialer{args: args}
+		// passthrough: the address names the ssh host; there is nothing to resolve.
+		target, opts = "passthrough:///"+node.Addr, append(opts, grpc.WithContextDialer(ssh.dial))
+	}
+	cc, err := grpc.NewClient(target, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("node %s (%s): %w", node.Name, node.Addr, err)
 	}
 	if err := waitReady(ctx, cc); err != nil {
 		_ = cc.Close()
 		hint := ""
-		if !node.Insecure {
+		switch {
+		case ssh != nil && ssh.reason() != "":
+			hint = "\nssh: " + ssh.reason()
+		case ssh != nil:
+			hint = " (over ssh: is groverd running on the node?)"
+		case !node.Insecure:
 			hint = " (TLS is on; if the node runs with --insecure-control, set insecure_control for this profile or pass --insecure)"
 		}
 		return nil, fmt.Errorf("node %s (%s) unreachable: %w%s", node.Name, node.Addr, err, hint)

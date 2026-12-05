@@ -166,6 +166,28 @@ type Profile struct {
 	ServerURL       string `toml:"server_url"`
 	CACertFile      string `toml:"ca_cert_file,omitempty"`
 	InsecureControl bool   `toml:"insecure_control,omitempty"`
+	SSH
+}
+
+// SSH reaches a groverd whose control port only listens on its own loopback:
+// the CLI runs `ssh -W 127.0.0.1:<port>` to the host in server_url for each
+// connection, so nothing stays open between commands. Empty User = no SSH.
+type SSH struct {
+	User    string `toml:"ssh_user,omitempty"`
+	Key     string `toml:"ssh_key,omitempty"`
+	Jump    string `toml:"ssh_jump,omitempty"`     // user@host of a bastion, optional
+	JumpKey string `toml:"ssh_jump_key,omitempty"` // key for the bastion
+	// JumpAddr is the address to dial for the bastion when its name resolves
+	// to several servers; the host key is still checked as Jump's host.
+	JumpAddr string `toml:"ssh_jump_addr,omitempty"`
+}
+
+// Enabled reports whether the profile is reached over SSH.
+func (s SSH) Enabled() bool { return s.User != "" }
+
+func (s SSH) expanded() SSH {
+	s.Key, s.JumpKey = ExpandPath(s.Key), ExpandPath(s.JumpKey)
+	return s
 }
 
 // Client is the grover CLI configuration (~/.grover/cli_config.toml).
@@ -249,13 +271,19 @@ type Node struct {
 	Addr     string
 	CACert   string
 	Insecure bool
+	SSH      SSH
+}
+
+func profileNode(name string, p Profile) Node {
+	return Node{Name: name, Addr: p.ServerURL, CACert: ExpandPath(p.CACertFile),
+		Insecure: p.InsecureControl, SSH: p.expanded()}
 }
 
 // Default returns the node commands talk to when none is named: the active
 // profile, else the top-level server_url.
 func (c Client) Default() Node {
 	if p, ok := c.Profiles[c.ActiveProfile]; ok && c.ActiveProfile != "" {
-		return Node{Name: c.ActiveProfile, Addr: p.ServerURL, CACert: ExpandPath(p.CACertFile), Insecure: p.InsecureControl}
+		return profileNode(c.ActiveProfile, p)
 	}
 	return Node{Name: c.ServerURL, Addr: c.ServerURL, CACert: ExpandPath(c.CACertFile), Insecure: c.InsecureControl}
 }
@@ -272,7 +300,7 @@ func (c Client) Resolve(nameOrAddr string) (Node, error) {
 		if strings.TrimSpace(p.ServerURL) == "" {
 			return Node{}, fmt.Errorf("profile %q has no server_url", key)
 		}
-		return Node{Name: key, Addr: p.ServerURL, CACert: ExpandPath(p.CACertFile), Insecure: p.InsecureControl}, nil
+		return profileNode(key, p), nil
 	}
 	if !strings.Contains(key, ":") {
 		return Node{}, fmt.Errorf("unknown node %q: not a profile name or host:port", key)
@@ -280,7 +308,7 @@ func (c Client) Resolve(nameOrAddr string) (Node, error) {
 	for _, name := range c.ProfileNames() {
 		p := c.Profiles[name]
 		if p.ServerURL == key {
-			return Node{Name: name, Addr: key, CACert: ExpandPath(p.CACertFile), Insecure: p.InsecureControl}, nil
+			return profileNode(name, p), nil
 		}
 	}
 	def := c.Default()

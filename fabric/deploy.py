@@ -8,13 +8,10 @@ import json
 import os
 from pathlib import Path
 import re
-import socket
 import subprocess
-import time
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTROL_PORT = 22444
-FIRST_TUNNEL_PORT = 22451
 DATA_PORTS = (30000, 30199)
 LINUX_BIN = ROOT / "bin/linux-amd64"
 
@@ -99,42 +96,44 @@ def deploy(config, sysctls):
         print("running")
 
 
-def tunnel_socket(config, node):
-    return Path(config).parent / f".{Path(config).stem}-{node}.ctl"
+def ssh_hosts(config):
+    """{host: {option: value}} from a config written by `survey.py ssh`."""
+    hosts, current = {}, None
+    for line in Path(config).read_text().splitlines():
+        words = line.split(None, 1)
+        if len(words) != 2 or words[0].startswith("#"):
+            continue
+        key, value = words[0].lower(), words[1].strip().strip('"')
+        if key == "host":
+            current = hosts.setdefault(value, {})
+        elif current is not None:
+            current[key] = value
+    return hosts
 
 
-def connect(config):
-    """Open control tunnels and save each node as a grover CLI profile."""
-    ports = {node: FIRST_TUNNEL_PORT + i for i, node in enumerate(nodes_in(config))}
-    for node, port in ports.items():
-        control = tunnel_socket(config, node)
-        run("ssh", "-F", config, "-S", control, "-O", "exit", node, check=False, capture_output=True)
-        run("ssh", "-F", config, "-M", "-S", control, "-o", "ExitOnForwardFailure=yes",
-            "-o", "BatchMode=yes", "-fNL", f"127.0.0.1:{port}:127.0.0.1:{CONTROL_PORT}", node,
-            stderr=subprocess.DEVNULL)
-        wait_for_port(port)
-    save_profiles(ports)
-
-
-def save_profiles(ports, options=()):
-    """Add the nodes to the normal CLI config; the first becomes the default,
-    which is where routes are stored. Other profiles are left alone."""
+def connect(config, options=()):
+    """Save each node as a grover CLI profile that reaches groverd over ssh,
+    through the bastion. The first node becomes the default, which is where
+    routes are stored. Other profiles are left alone; nothing stays open."""
+    hosts = ssh_hosts(config)
+    bastion = hosts.get("bastion")
     grover = [ROOT / "bin/grover", *options]
-    for node, port in ports.items():
-        run(*grover, "profile", "set", node, "--server", f"127.0.0.1:{port}",
-            "--insecure-control", stdout=subprocess.DEVNULL)
-    run(*grover, "profile", "use", next(iter(ports)))
-
-
-def wait_for_port(port, timeout=15):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            socket.create_connection(("127.0.0.1", port), 1).close()
-            return
-        except OSError:
-            time.sleep(0.2)
-    raise RuntimeError(f"Tunnel on port {port} did not open.")
+    names = nodes_in(config)
+    for name in names:
+        node = hosts[name]
+        address = node["hostname"]
+        server = f"[{address}]:{CONTROL_PORT}" if ":" in address else f"{address}:{CONTROL_PORT}"
+        flags = ["--server", server, "--insecure-control", "--ssh-user", node.get("user", "ubuntu")]
+        if "identityfile" in node:
+            flags += ["--ssh-key", node["identityfile"]]
+        if bastion and node.get("proxyjump") == "bastion":
+            flags += ["--ssh-jump", f"{bastion['user']}@{bastion.get('hostkeyalias', bastion['hostname'])}"]
+            if "identityfile" in bastion:
+                flags += ["--ssh-jump-key", bastion["identityfile"]]
+            if "hostkeyalias" in bastion and bastion["hostkeyalias"] != bastion["hostname"]:
+                flags += ["--ssh-jump-addr", bastion["hostname"]]
+        run(*grover, "profile", "set", name, *flags, stdout=subprocess.DEVNULL)
+    run(*grover, "profile", "use", names[0])
 
 
 def routes(a, relay, b):
@@ -146,7 +145,12 @@ def prepare_routes(paths):
     grover = [ROOT / "bin/grover"]
     stored = json.loads(run(*grover, "--json", "route", "list", stdout=subprocess.PIPE).stdout)
     for name in {route["name"] for route in stored["routes"]} & set(paths):
-        run(*grover, "route", "close", name, stdout=subprocess.DEVNULL)
+        # A route saved with addresses that no longer work cannot be closed;
+        # route put below replaces it either way.
+        closed = run(*grover, "route", "close", name, check=False, capture_output=True)
+        if closed.returncode:
+            print(f"note: could not close old route {name} (replacing it anyway):",
+                  closed.stderr.strip().splitlines()[0] if closed.stderr.strip() else "", flush=True)
     for name, (a, via, b) in paths.items():
         run(*grover, "route", "put", name, "--between", f"{a},{b}",
             *(("--via", via) if via else ()), stdout=subprocess.DEVNULL)

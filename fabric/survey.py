@@ -21,7 +21,6 @@ ROOT = Path(__file__).resolve().parents[1]
 MIN_SCHEDULE_DELAY_HOURS = 1.05
 DEFAULT_SLICE_NAME = "grover-l2sts-triangle"
 GROVERD_PORT = grover_deploy.CONTROL_PORT
-FIRST_TUNNEL_PORT = grover_deploy.FIRST_TUNNEL_PORT
 SSH_CONFIG_DIR = ROOT / "fabric"
 
 def now():
@@ -340,11 +339,6 @@ def print_ssh(manager, slice_id=None, slice_name=None):
     print("\nLog in:")
     for name in ready:
         print(" ", ssh_command(config, name))
-    print("\nForward groverd control ports to this machine:")
-    for offset, name in enumerate(sorted(ready + missing)):
-        if name in ready:
-            forward = f"{FIRST_TUNNEL_PORT + offset}:127.0.0.1:{GROVERD_PORT}"
-            print(" ", ssh_command(config, name, ("-fNL", forward)))
     print(f"\nCopy files:\n  scp -F {shlex.quote(str(config))} FILE NODE:")
     return 2 if missing else 0
 
@@ -513,7 +507,7 @@ def bring_up(ssh_config, install=True):
     if install:
         print("Building grover and installing groverd on every node", flush=True)
         grover_deploy.deploy(ssh_config, HOST_SYSCTLS)
-    print("Opening control tunnels and saving CLI profiles", flush=True)
+    print("Saving CLI profiles (the grover CLI reaches each node over ssh)", flush=True)
     grover_deploy.connect(ssh_config)
     print("Preparing routes", flush=True)
     grover_deploy.prepare_routes(grover_deploy.routes("grover-a", "grover-relay", "grover-b"))

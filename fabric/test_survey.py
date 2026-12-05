@@ -135,13 +135,23 @@ class DeployTests(unittest.TestCase):
         self.assertIn('--control-host 127.0.0.1', script)
         self.assertEqual(subprocess.run(['bash', '-n'], input=script, text=True).returncode, 0)
 
-    def test_saves_profiles_and_makes_the_first_the_default(self):
-        with patch.object(deploy, 'run') as run:
-            deploy.save_profiles({'grover-a': 22451, 'grover-b': 22452})
+    def test_profiles_reach_nodes_over_ssh_through_the_bastion(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 's.ssh'
+            path.write_text('# Generated\nLogLevel ERROR\n\nHost bastion\n  HostName 192.0.2.9\n'
+                '  HostKeyAlias bastion.fabric-testbed.net\n  User me_1\n  IdentityFile "/k/bastion key"\n\n'
+                'Host grover-b\n  HostName 10.0.0.2\n  User ubuntu\n  IdentityFile "/k/s"\n  ProxyJump bastion\n\n'
+                'Host grover-a\n  HostName 2001:db8::1\n  User ubuntu\n  IdentityFile "/k/s"\n  ProxyJump bastion\n')
+            with patch.object(deploy, 'run') as run:
+                deploy.connect(path)
         calls = [call.args[1:] for call in run.call_args_list]
+        jump = ('--ssh-jump', 'me_1@bastion.fabric-testbed.net', '--ssh-jump-key', '/k/bastion key',
+                '--ssh-jump-addr', '192.0.2.9')
         self.assertEqual(calls, [
-            ('profile', 'set', 'grover-a', '--server', '127.0.0.1:22451', '--insecure-control'),
-            ('profile', 'set', 'grover-b', '--server', '127.0.0.1:22452', '--insecure-control'),
+            ('profile', 'set', 'grover-a', '--server', '[2001:db8::1]:22444', '--insecure-control',
+             '--ssh-user', 'ubuntu', '--ssh-key', '/k/s', *jump),
+            ('profile', 'set', 'grover-b', '--server', '10.0.0.2:22444', '--insecure-control',
+             '--ssh-user', 'ubuntu', '--ssh-key', '/k/s', *jump),
             ('profile', 'use', 'grover-a')])
 
     def test_nodes_ports_and_routes(self):
@@ -201,7 +211,6 @@ class SSHTests(unittest.TestCase):
         code, out = self.run_ssh(slice_name='s')
         self.assertEqual(code, 0)
         self.manager.get_slice.assert_called_with(name='s')
-        self.assertIn('22451:127.0.0.1:22444 grover-a', out)
         path = Path(self.dir.name) / 's.ssh'
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         # OpenSSH itself must accept the file and resolve it as intended.

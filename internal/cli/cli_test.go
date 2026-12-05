@@ -242,3 +242,36 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestProfileSSHSettings(t *testing.T) {
+	env := startNodes(t, 0)
+	env.must("profile", "set", "n1", "--server", "10.0.0.5:22444", "--insecure-control",
+		"--ssh-user", "ubuntu", "--ssh-key", "~/.ssh/node", "--ssh-jump", "me@bastion.example", "--ssh-jump-key", "~/.ssh/b")
+	out := env.must("profile", "list")
+	if !strings.Contains(out, "ssh ubuntu via me@bastion.example") {
+		t.Fatalf("profile list does not show ssh:\n%s", out)
+	}
+	cfg, err := config.LoadClient(env.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := cfg.Resolve("n1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if home, _ := os.UserHomeDir(); node.SSH.Key != filepath.Join(home, ".ssh/node") || node.SSH.Jump != "me@bastion.example" {
+		t.Fatalf("resolved ssh settings: %+v", node.SSH)
+	}
+	// Changing only the server keeps ssh; --no-ssh clears it.
+	env.must("profile", "set", "n1", "--server", "10.0.0.6:22444")
+	if cfg, _ = config.LoadClient(env.cfgPath); cfg.Profiles["n1"].User != "ubuntu" {
+		t.Fatal("ssh settings lost on an unrelated update")
+	}
+	env.must("profile", "set", "n1", "--no-ssh")
+	if cfg, _ = config.LoadClient(env.cfgPath); cfg.Profiles["n1"].SSH != (config.SSH{}) {
+		t.Fatal("--no-ssh kept ssh settings")
+	}
+	if _, err := env.run("profile", "set", "n2", "--server", "h:1", "--ssh-key", "k"); err == nil {
+		t.Fatal("ssh key without --ssh-user was accepted")
+	}
+}

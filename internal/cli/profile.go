@@ -20,12 +20,16 @@ func profileCommand(a *app) *cobra.Command {
 
 func profileSet(a *app) *cobra.Command {
 	var server, caCert string
-	var insecure, secure bool
+	var insecure, secure, noSSH bool
+	var ssh config.SSH
 	cmd := &cobra.Command{
-		Use:     "set <name>",
-		Short:   "Create or update a profile",
-		Example: "  grover profile set uc --server uc.example.edu:22444 --ca-cert ~/.grover/certs/uc.crt\n  grover profile set local --server localhost:22444 --insecure-control",
-		Args:    cobra.ExactArgs(1),
+		Use:   "set <name>",
+		Short: "Create or update a profile",
+		Example: "  grover profile set uc --server uc.example.edu:22444 --ca-cert ~/.grover/certs/uc.crt\n" +
+			"  grover profile set local --server localhost:22444 --insecure-control\n" +
+			"  grover profile set node1 --server 10.0.0.5:22444 --insecure-control \\\n" +
+			"    --ssh-user ubuntu --ssh-key ~/.ssh/node --ssh-jump me@bastion.example.org --ssh-jump-key ~/.ssh/bastion",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := strings.TrimSpace(args[0])
 			if name == "" || strings.ContainsAny(name, ":/ ") {
@@ -51,8 +55,26 @@ func profileSet(a *app) *cobra.Command {
 			if secure {
 				p.InsecureControl = false
 			}
+			sshFlags := map[string]*string{"ssh-user": &p.User, "ssh-key": &p.Key, "ssh-jump": &p.Jump,
+				"ssh-jump-key": &p.JumpKey, "ssh-jump-addr": &p.JumpAddr}
+			values := map[string]string{"ssh-user": ssh.User, "ssh-key": ssh.Key, "ssh-jump": ssh.Jump,
+				"ssh-jump-key": ssh.JumpKey, "ssh-jump-addr": ssh.JumpAddr}
+			for flag, field := range sshFlags {
+				if cmd.Flags().Changed(flag) {
+					if noSSH {
+						return errorf("--no-ssh clears the ssh settings; do not combine it with --%s", flag)
+					}
+					*field = strings.TrimSpace(values[flag])
+				}
+			}
+			if noSSH {
+				p.SSH = config.SSH{}
+			}
 			if p.ServerURL == "" {
 				return errorf("profile %q needs --server host:port", name)
+			}
+			if !p.Enabled() && p.SSH != (config.SSH{}) {
+				return errorf("profile %q has ssh settings but no --ssh-user", name)
 			}
 			cfg.Profiles[name] = p
 			if cfg.ActiveProfile == "" {
@@ -70,6 +92,13 @@ func profileSet(a *app) *cobra.Command {
 	cmd.Flags().StringVar(&caCert, "ca-cert", "", "CA certificate for TLS")
 	cmd.Flags().BoolVar(&insecure, "insecure-control", false, "dial this node without TLS")
 	cmd.Flags().BoolVar(&secure, "tls", false, "dial this node with TLS (undo --insecure-control)")
+	f := cmd.Flags()
+	f.StringVar(&ssh.User, "ssh-user", "", "reach groverd over ssh as this user: each connection runs ssh to the --server host and on to 127.0.0.1:<port> there")
+	f.StringVar(&ssh.Key, "ssh-key", "", "ssh private key for the node")
+	f.StringVar(&ssh.Jump, "ssh-jump", "", "bastion to ssh through, user@host")
+	f.StringVar(&ssh.JumpKey, "ssh-jump-key", "", "ssh private key for the bastion")
+	f.StringVar(&ssh.JumpAddr, "ssh-jump-addr", "", "address to dial for the bastion (its host key is still checked as --ssh-jump's host)")
+	f.BoolVar(&noSSH, "no-ssh", false, "dial --server directly again (clear the ssh settings)")
 	return cmd
 }
 
@@ -144,7 +173,7 @@ func profileDelete(a *app) *cobra.Command {
 
 func printProfiles(cmd *cobra.Command, cfg config.Client) {
 	t := table(cmd.OutOrStdout())
-	fmt.Fprintln(t, "\tNAME\tSERVER\tTLS\tCA CERT")
+	fmt.Fprintln(t, "\tNAME\tSERVER\tTLS\tVIA\tCA CERT")
 	for _, name := range cfg.ProfileNames() {
 		p := cfg.Profiles[name]
 		mark := ""
@@ -155,7 +184,14 @@ func printProfiles(cmd *cobra.Command, cfg config.Client) {
 		if p.InsecureControl {
 			tls = "no"
 		}
-		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\n", mark, name, p.ServerURL, tls, dash(p.CACertFile))
+		via := "-"
+		if p.Enabled() {
+			via = "ssh " + p.User
+			if p.Jump != "" {
+				via += " via " + p.Jump
+			}
+		}
+		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\n", mark, name, p.ServerURL, tls, via, dash(p.CACertFile))
 	}
 	t.Flush()
 	if len(cfg.Profiles) == 0 {

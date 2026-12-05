@@ -10,12 +10,13 @@ and prepares every route. No scheduler checkout is required. It starts no transf
 | `setup` | Same, for a slice that is already reserved |
 | `ssh` | Print SSH commands, discovered from the slice |
 | `deploy` | Rebuild and reinstall groverd everywhere, connect (restarts groverd: aborts running jobs) |
-| `connect` | Reopen control tunnels and re-prepare routes (e.g. after your laptop sleeps) |
+| `connect` | Save the nodes as CLI profiles (reached over SSH) and re-prepare routes |
 
 `deploy` and `connect` use the config written by `ssh`/`setup`, so they need no
 FABRIC token. They save the nodes as CLI profiles, make `grover-a` the default
 (undo with `grover profile use <name>`), and install `grover` in Go's bin directory. Every node runs the same binary, flags and systemd service; the
-control API listens on localhost only and is reached through SSH tunnels.
+control API listens on localhost only; each `grover` command reaches it by running
+`ssh` through the bastion (settings saved in the profile), so nothing stays open.
 
 ```sh
 fabric/.venv/bin/python fabric/survey.py deploy --slice-name grover-losa-newy
@@ -84,7 +85,7 @@ To retry configuration and link verification only:
 fabric/.venv/bin/python fabric/survey.py setup
 ```
 
-Print complete SSH and groverd control-tunnel commands, discovered from the live
+Print complete SSH commands, discovered from the live
 slice (works before `setup` and for any slice you own; writes `fabric/<slice>.ssh`):
 
 ```sh
