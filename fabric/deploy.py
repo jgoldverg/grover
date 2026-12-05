@@ -57,7 +57,7 @@ def on_node(config, node, script, **options):
 
 def build():
     # A stray vendor/ directory must not change what gets built.
-    run("make", "-s", "build", "linux", cwd=ROOT, env={**os.environ, "GOFLAGS": "-mod=readonly"})
+    run("make", "-s", "build", "linux", "install", cwd=ROOT, env={**os.environ, "GOFLAGS": "-mod=readonly"})
 
 
 def install_script(sysctls):
@@ -104,7 +104,7 @@ def tunnel_socket(config, node):
 
 
 def connect(config):
-    """Open control tunnels and write a grover CLI config for the slice."""
+    """Open control tunnels and save each node as a grover CLI profile."""
     ports = {node: FIRST_TUNNEL_PORT + i for i, node in enumerate(nodes_in(config))}
     for node, port in ports.items():
         control = tunnel_socket(config, node)
@@ -113,16 +113,17 @@ def connect(config):
             "-o", "BatchMode=yes", "-fNL", f"127.0.0.1:{port}:127.0.0.1:{CONTROL_PORT}", node,
             stderr=subprocess.DEVNULL)
         wait_for_port(port)
-    cli = Path(config).with_suffix(".toml")
-    cli.write_text(cli_config(ports))
-    return cli, ports
+    save_profiles(ports)
 
 
-def cli_config(ports):
-    lines = [f'active_profile = "{next(iter(ports))}"', 'log_level = "warn"']
+def save_profiles(ports, options=()):
+    """Add the nodes to the normal CLI config; the first becomes the default,
+    which is where routes are stored. Other profiles are left alone."""
+    grover = [ROOT / "bin/grover", *options]
     for node, port in ports.items():
-        lines += ["", f"[profiles.{node}]", f'server_url = "127.0.0.1:{port}"', "insecure_control = true"]
-    return "\n".join(lines) + "\n"
+        run(*grover, "profile", "set", node, "--server", f"127.0.0.1:{port}",
+            "--insecure-control", stdout=subprocess.DEVNULL)
+    run(*grover, "profile", "use", next(iter(ports)))
 
 
 def wait_for_port(port, timeout=15):
@@ -141,8 +142,8 @@ def routes(a, relay, b):
     return {"direct": (a, None, b), "via-relay": (a, relay, b)}
 
 
-def prepare_routes(cli, paths):
-    grover = [ROOT / "bin/grover", "--config", cli]
+def prepare_routes(paths):
+    grover = [ROOT / "bin/grover"]
     stored = json.loads(run(*grover, "--json", "route", "list", stdout=subprocess.PIPE).stdout)
     for name in {route["name"] for route in stored["routes"]} & set(paths):
         run(*grover, "route", "close", name, stdout=subprocess.DEVNULL)

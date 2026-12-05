@@ -21,8 +21,98 @@ type Counters struct {
 	packetsReceived atomic.Uint64
 	retransmits     atomic.Uint64
 
-	rttMu  sync.Mutex
-	rttAvg float64 // milliseconds, EWMA
+	rttMu                           sync.Mutex
+	rttAvg, rttMin, rttMax, rttLast float64 // milliseconds
+
+	confirmed         atomic.Uint64
+	inflight, window  atomic.Int64
+	resentGap         atomic.Uint64
+	resentTimeout     atomic.Uint64
+	acksIn, ackInB    atomic.Uint64
+	acksOut, ackOutB  atomic.Uint64
+	dupes, outOfOrder atomic.Uint64
+	gaps              atomic.Int64
+	phase             [numPhases]atomic.Int64 // nanoseconds
+}
+
+// Phase is what a stream's time was spent on.
+type Phase int
+
+const (
+	Source  Phase = iota // reading the source
+	Send                 // socket writes
+	Window               // window full, waiting for acknowledgements
+	Confirm              // waiting for the receiver to confirm
+	numPhases
+)
+
+// Spent adds time to a phase. Streams add concurrently, so phases are
+// stream-seconds.
+func (c *Counters) Spent(p Phase, d time.Duration) {
+	if c != nil && d > 0 {
+		c.phase[p].Add(int64(d))
+	}
+}
+
+// ObserveConfirmed records payload bytes the receiver acknowledged.
+func (c *Counters) ObserveConfirmed(n int) {
+	if c != nil && n > 0 {
+		c.confirmed.Add(uint64(n))
+	}
+}
+
+// AddFlight adjusts bytes in flight and the window; each stream reports changes.
+func (c *Counters) AddFlight(inflight, window int64) {
+	if c != nil {
+		c.inflight.Add(inflight)
+		c.window.Add(window)
+	}
+}
+
+// ObserveResend attributes one retransmission to its cause.
+func (c *Counters) ObserveResend(timeout bool) {
+	if c == nil {
+		return
+	}
+	if timeout {
+		c.resentTimeout.Add(1)
+	} else {
+		c.resentGap.Add(1)
+	}
+}
+
+// ObserveAckIn and ObserveAckOut count acknowledgement packets.
+func (c *Counters) ObserveAckIn(n int) {
+	if c != nil {
+		c.acksIn.Add(1)
+		c.ackInB.Add(uint64(n))
+	}
+}
+
+func (c *Counters) ObserveAckOut(n int) {
+	if c != nil {
+		c.acksOut.Add(1)
+		c.ackOutB.Add(uint64(n))
+	}
+}
+
+func (c *Counters) ObserveDuplicate() {
+	if c != nil {
+		c.dupes.Add(1)
+	}
+}
+
+func (c *Counters) ObserveOutOfOrder() {
+	if c != nil {
+		c.outOfOrder.Add(1)
+	}
+}
+
+// AddGaps adjusts the number of holes currently open.
+func (c *Counters) AddGaps(n int) {
+	if c != nil && n != 0 {
+		c.gaps.Add(int64(n))
+	}
 }
 
 // Snapshot is a point-in-time copy of the counters.
@@ -37,6 +127,15 @@ type Snapshot struct {
 	PacketsReceived uint64
 	Retransmits     uint64
 	RTTMs           float64
+
+	RTTMinMs, RTTMaxMs, RTTLastMs float64
+	Confirmed                     uint64
+	Inflight, Window              uint64
+	ResentGap, ResentTimeout      uint64
+	AcksIn, AckInBytes            uint64
+	AcksOut, AckOutBytes          uint64
+	Duplicates, OutOfOrder, Gaps  uint64
+	Phases                        [numPhases]time.Duration
 }
 
 func (c *Counters) ObserveSend(n int, retransmit bool) {
@@ -94,6 +193,11 @@ func (c *Counters) ObserveAck(rtt time.Duration) {
 	}
 	ms := float64(rtt) / float64(time.Millisecond)
 	c.rttMu.Lock()
+	c.rttLast = ms
+	if c.rttMin == 0 || ms < c.rttMin {
+		c.rttMin = ms
+	}
+	c.rttMax = max(c.rttMax, ms)
 	if c.rttAvg == 0 {
 		c.rttAvg = ms
 	} else {
@@ -107,9 +211,21 @@ func (c *Counters) Snapshot() Snapshot {
 		return Snapshot{}
 	}
 	c.rttMu.Lock()
-	rtt := c.rttAvg
+	rtt, rttMin, rttMax, rttLast := c.rttAvg, c.rttMin, c.rttMax, c.rttLast
 	c.rttMu.Unlock()
+	var phases [numPhases]time.Duration
+	for i := range phases {
+		phases[i] = time.Duration(c.phase[i].Load())
+	}
 	return Snapshot{
+		RTTMinMs: rttMin, RTTMaxMs: rttMax, RTTLastMs: rttLast,
+		Confirmed: c.confirmed.Load(), Inflight: gauge(&c.inflight), Window: gauge(&c.window),
+		ResentGap: c.resentGap.Load(), ResentTimeout: c.resentTimeout.Load(),
+		AcksIn: c.acksIn.Load(), AckInBytes: c.ackInB.Load(),
+		AcksOut: c.acksOut.Load(), AckOutBytes: c.ackOutB.Load(),
+		Duplicates: c.dupes.Load(), OutOfOrder: c.outOfOrder.Load(), Gaps: gauge(&c.gaps),
+		Phases: phases,
+
 		BytesSent:       c.bytesSent.Load(),
 		BytesRetransmit: c.bytesRetransmit.Load(),
 		BytesReceived:   c.bytesReceived.Load(),
@@ -122,3 +238,5 @@ func (c *Counters) Snapshot() Snapshot {
 		RTTMs:           rtt,
 	}
 }
+
+func gauge(v *atomic.Int64) uint64 { return uint64(max(v.Load(), 0)) }

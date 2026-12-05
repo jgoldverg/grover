@@ -35,14 +35,14 @@ type udpEndpoint struct {
 	recv     *receiver
 	tuning   tuning.Tuning
 	ctx      context.Context
-	dropped  atomic.Uint64
 	mu       sync.Mutex
 	sessions map[uint32]*udpSession
 	finished map[uint32]udpFinished
 }
 
 type udpSession struct {
-	ch chan udpPacket
+	ch      chan udpPacket
+	dropped atomic.Uint64
 }
 
 type udpFinished struct {
@@ -114,7 +114,7 @@ func (e *udpEndpoint) dispatch(p []byte, addr *net.UDPAddr) {
 		select {
 		case s.ch <- pkt:
 		default:
-			e.dropped.Add(1) // the sender will retransmit
+			s.dropped.Add(1) // the sender will retransmit
 		}
 		return
 	}
@@ -165,6 +165,7 @@ func (e *udpEndpoint) receiveFile(s wire.UDPStartPacket, ctrl *net.UDPAddr, sess
 		JobID: s.JobID, RouteID: s.RouteID, Destination: s.Destination, RelativePath: s.RelativePath,
 		Protocol: pb.DataProtocol_DATA_PROTOCOL_UDP, FileSize: s.FileSize, StreamID: 1, Length: s.FileSize,
 	})
+	handle.setQueue(sess, e.conn)
 	err := e.receiveInto(s, ctrl, sess, handle)
 	handle.Done(err)
 	e.mu.Lock()
@@ -189,7 +190,8 @@ func (e *udpEndpoint) receiveInto(s wire.UDPStartPacket, ctrl *net.UDPAddr, sess
 	defer f.Close()
 	e.reply(wire.UDPReady, s.SessionKey, "", ctrl)
 	complete := func() error {
-		if err := f.Sync(); err != nil {
+		defer handle.s.clock.stop() // lingering afterwards is not work
+		if err := timed(&handle.s.clock.sync, f.Sync); err != nil {
 			return err
 		}
 		e.mu.Lock()
@@ -201,17 +203,16 @@ func (e *udpEndpoint) receiveInto(s wire.UDPStartPacket, ctrl *net.UDPAddr, sess
 	if s.FileSize == 0 {
 		return complete()
 	}
-	dst := &countingWriterAt{w: f, onWrite: handle.Add}
+	dst := &countingWriterAt{w: f, clock: &handle.s.clock, onWrite: handle.Add}
 	t := e.tuning.Merge(tuning.Tuning{UDPAckEveryPackets: s.AckEveryPackets, UDPAckEveryMs: s.AckEveryMs, UDPWriteFlushBytes: s.WriteFlushBytes})
 	_, err = udpdataplane.Receive(e.ctx, udpdataplane.ReceiveConfig{
-		Transport:       &chanTransport{ch: sess.ch, conn: e.conn},
+		Transport:       &chanTransport{ch: sess.ch, conn: e.conn, clock: &handle.s.clock},
 		SessionKey:      s.SessionKey,
 		StreamIDs:       s.StreamIDs,
 		Collector:       handle.j.counters,
 		ExpectedSize:    s.FileSize,
 		AckEveryPackets: int(t.UDPAckEveryPackets),
 		AckEvery:        t.UDPAckEvery(),
-		BatchPackets:    int(t.UDPBatchPackets),
 		WriteFlushBytes: t.UDPWriteFlushBytes,
 		OnComplete:      complete,
 	}, dst)
@@ -239,9 +240,24 @@ type chanTransport struct {
 	ch       chan udpPacket
 	conn     *net.UDPConn
 	deadline time.Time
+	clock    *receiveClock
 }
 
 func (t *chanTransport) ReadPacket(buf []byte) (int, *net.UDPAddr, error) {
+	// A passed deadline wins even when packets wait: due ACKs depend on it.
+	if !t.deadline.IsZero() && time.Until(t.deadline) <= 0 {
+		return 0, nil, os.ErrDeadlineExceeded
+	}
+	select { // a packet is usually waiting; only blocking counts as waiting
+	case p, ok := <-t.ch:
+		if !ok {
+			return 0, nil, net.ErrClosed
+		}
+		return copy(buf, p.data), p.addr, nil
+	default:
+	}
+	blocked := time.Now()
+	defer func() { t.clock.wait.Add(int64(time.Since(blocked))) }()
 	var timeout <-chan time.Time
 	if !t.deadline.IsZero() {
 		d := time.Until(t.deadline)
@@ -268,15 +284,17 @@ func (t *chanTransport) WritePacket(p []byte, to *net.UDPAddr) (int, error) {
 }
 func (t *chanTransport) SetReadDeadline(d time.Time) error { t.deadline = d; return nil }
 func (t *chanTransport) SetWriteDeadline(time.Time) error  { return nil }
-func (t *chanTransport) RemoteAddr() *net.UDPAddr          { return nil }
 
 type countingWriterAt struct {
 	w       io.WriterAt
+	clock   *receiveClock
 	onWrite func(int)
 }
 
 func (c *countingWriterAt) WriteAt(p []byte, off int64) (int, error) {
+	start := time.Now()
 	n, err := c.w.WriteAt(p, off)
+	c.clock.write.Add(int64(time.Since(start)))
 	if n > 0 {
 		c.onWrite(n)
 	}

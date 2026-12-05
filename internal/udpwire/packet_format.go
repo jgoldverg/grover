@@ -3,7 +3,6 @@ package udpwire
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"hash/crc32"
 )
 
@@ -15,9 +14,6 @@ const (
 	StatusHeaderLen      = 15
 	SackBlockLen         = 8 // two uint32 values
 	MaxSackRanges        = 255
-
-	HelloMagic   = "GRVR"
-	HelloVersion = 1
 )
 
 type DataPacket struct {
@@ -27,25 +23,6 @@ type DataPacket struct {
 	Offset    uint64
 	Payload   []byte
 	Checksum  uint32 // CRC32 over payload
-}
-
-func (p *DataPacket) Encode(dst []byte) (int, error) {
-	need := DataHeaderLen + len(p.Payload) + 4 // 4 bytes for checksum
-	if len(dst) < need {
-		return 0, errors.New("buffer too small")
-	}
-	dst[0] = Version
-	dst[1] = KindData
-	binary.BigEndian.PutUint32(dst[2:6], p.SessionID)
-	binary.BigEndian.PutUint32(dst[6:10], p.StreamID)
-	binary.BigEndian.PutUint32(dst[10:14], p.Seq)
-	binary.BigEndian.PutUint64(dst[14:22], p.Offset)
-	binary.BigEndian.PutUint32(dst[22:26], uint32(len(p.Payload)))
-
-	copy(dst[26:], p.Payload)
-	sum := crc32.ChecksumIEEE(p.Payload)
-	binary.BigEndian.PutUint32(dst[26+len(p.Payload):need], sum)
-	return need, nil
 }
 
 func EncodeDataPacketInPlace(dst []byte, sessionID, streamID, seq uint32, offset uint64, payloadLen int) (int, error) {
@@ -185,74 +162,4 @@ func (sp *StatusPacket) Decode(src []byte) (int, error) {
 	}
 
 	return need, nil
-}
-
-type HelloPacket struct {
-	SessionID []byte
-	Token     []byte
-}
-
-func (hp *HelloPacket) Encode(buf []byte) (int, error) {
-	if len(hp.SessionID) > 0xff {
-		return 0, fmt.Errorf("sessionID too long for hello packet: %d", len(hp.SessionID))
-	}
-	if len(hp.Token) > 0xffff {
-		return 0, fmt.Errorf("token too long for hello packet: %d", len(hp.Token))
-	}
-
-	totalLen := len(HelloMagic) + 1 + 1 + len(hp.SessionID) + 2 + len(hp.Token)
-	if len(buf) < totalLen {
-		return 0, fmt.Errorf("buffer too small: need %d, got %d", totalLen, len(buf))
-	}
-
-	offset := 0
-	copy(buf[offset:], []byte(HelloMagic))
-	offset += len(HelloMagic)
-
-	buf[offset] = HelloVersion
-	offset++
-
-	buf[offset] = byte(len(hp.SessionID))
-	offset++
-	copy(buf[offset:offset+len(hp.SessionID)], hp.SessionID)
-	offset += len(hp.SessionID)
-
-	binary.BigEndian.PutUint16(buf[offset:offset+2], uint16(len(hp.Token)))
-	offset += 2
-	copy(buf[offset:offset+len(hp.Token)], hp.Token)
-	offset += len(hp.Token)
-
-	return offset, nil
-}
-
-func (hp *HelloPacket) Decode(buf []byte) (int, error) {
-	if len(buf) < len(HelloMagic)+2 {
-		return 0, fmt.Errorf("buffer too small for hello packet: %d", len(buf))
-	}
-	if string(buf[:len(HelloMagic)]) != HelloMagic {
-		return 0, fmt.Errorf("unexpected hello magic %q", string(buf[:len(HelloMagic)]))
-	}
-	if buf[len(HelloMagic)] != HelloVersion {
-		return 0, fmt.Errorf("unexpected hello version %d", buf[len(HelloMagic)])
-	}
-
-	offset := len(HelloMagic) + 1
-	sessionLen := int(buf[offset])
-	offset++
-	if len(buf) < offset+sessionLen+2 {
-		return 0, fmt.Errorf("hello packet truncated before session id bytes")
-	}
-
-	hp.SessionID = append(hp.SessionID[:0], buf[offset:offset+sessionLen]...)
-	offset += sessionLen
-
-	tokenLen := int(binary.BigEndian.Uint16(buf[offset : offset+2]))
-	offset += 2
-	if len(buf) < offset+tokenLen {
-		return 0, fmt.Errorf("hello packet truncated before token bytes")
-	}
-	hp.Token = append(hp.Token[:0], buf[offset:offset+tokenLen]...)
-	offset += tokenLen
-
-	return offset, nil
 }

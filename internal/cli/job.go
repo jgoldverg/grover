@@ -117,15 +117,11 @@ func jobGet(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			j, err := c.Transfers.GetJob(cmd.Context(), &pb.GetJobRequest{JobId: args[0], Files: fileView(all)})
+			e, err := a.getBoth(cmd.Context(), c, args[0], fileView(all))
 			if err != nil {
 				return err
 			}
-			if a.jsonOut {
-				return printProto(cmd.OutOrStdout(), j)
-			}
-			printJobSummary(cmd.OutOrStdout(), j)
-			return nil
+			return a.printEnds(cmd.OutOrStdout(), e)
 		},
 	}
 	n.register(cmd)
@@ -184,7 +180,7 @@ files that start after the change; files already in flight keep their settings.`
 			if a.jsonOut {
 				return printProto(cmd.OutOrStdout(), j)
 			}
-			printJobSummary(cmd.OutOrStdout(), j)
+			printJobSummary(cmd.OutOrStdout(), j, nil)
 			return nil
 		},
 	}
@@ -336,7 +332,7 @@ func historyGet(a *app) *cobra.Command {
 				fmt.Fprintf(w, "energy:  %.1f J\n", rec.Entry.EnergyJoules)
 			}
 			if rec.Final != nil {
-				printJobSummary(w, rec.Final)
+				printJobSummary(w, rec.Final, ends{src: asRole(rec.Final, false), dst: asRole(rec.Final, true)}.metricLines())
 			} else {
 				fmt.Fprintf(w, "no final.json yet (job running or groverd stopped mid-job); %d files planned\n", len(rec.Manifest.GetFiles()))
 			}
@@ -365,10 +361,29 @@ func historySnapshots(a *app) *cobra.Command {
 				return printProto(cmd.OutOrStdout(), list)
 			}
 			t := table(cmd.OutOrStdout())
-			fmt.Fprintln(t, "TIME\tSTATE\tBYTES\tCURRENT\tAVERAGE\tSTREAMS\tRETRANSMITS")
+			if h.dest {
+				fmt.Fprintln(t, "TIME\tRECEIVED\tCURRENT\tPACKETS\tDUPLICATE\tGAPS\tQUEUE\tDROPPED\tLIMITED BY")
+			} else {
+				fmt.Fprintln(t, "TIME\tBYTES\tCURRENT\tRTT MS\tIN FLIGHT\tWINDOW\tRESENT\tLIMITED BY")
+			}
+			var prev ends
 			for _, j := range list.GetJobs() {
-				fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%d\t%d\n", formatTime(j.SampledAtUnixNano), stateName(j.State),
-					formatBytes(j.BytesDone), formatRate(j.CurrentBps), formatRate(j.AverageBps), j.StreamsActive, j.Retransmits)
+				now := ends{src: asRole(j, false), dst: asRole(j, true)}
+				limit := "-"
+				if prev.src != nil || prev.dst != nil {
+					limit = now.subtract(prev).limitedBy()
+				}
+				prev = now
+				if h.dest {
+					m := j.GetReceive()
+					fmt.Fprintf(t, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%s\n", formatTime(j.SampledAtUnixNano), formatBytes(j.BytesDone),
+						formatRate(j.CurrentBps), m.GetPackets(), m.GetDuplicates(), m.GetGaps(), m.GetQueuePackets(), m.GetQueueDrops()+m.GetSocketDrops(), limit)
+					continue
+				}
+				m := j.GetSend()
+				fmt.Fprintf(t, "%s\t%s\t%s\t%.1f\t%s\t%s\t%d\t%s\n", formatTime(j.SampledAtUnixNano), formatBytes(j.BytesDone),
+					formatRate(j.CurrentBps), m.GetRttLastMs(), formatBytes(m.GetInflightBytes()), formatBytes(m.GetWindowBytes()),
+					m.GetRetransmitsGap()+m.GetRetransmitsTimeout()+m.GetTcpRetransmits(), limit)
 			}
 			return t.Flush()
 		},
@@ -406,4 +421,12 @@ func historyEnergy(a *app) *cobra.Command {
 	h.register(cmd)
 	cmd.Flags().Uint32Var(&limit, "limit", 0, "maximum rows (0 = all)")
 	return cmd
+}
+
+// asRole returns the job if it is the receiving (or sending) view, else nil.
+func asRole(j *pb.Job, dest bool) *pb.Job {
+	if (j.GetRole() == pb.EndpointRole_ENDPOINT_ROLE_DESTINATION) == dest {
+		return j
+	}
+	return nil
 }

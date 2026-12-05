@@ -22,6 +22,7 @@ type FileTask struct {
 	Target      *target // nil means copy locally on this node
 	Tuning      tuning.Tuning
 	Counters    *metrics.Counters
+	tcp         *tcpTracker
 	Progress    Progress
 }
 

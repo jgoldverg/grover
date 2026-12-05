@@ -4,7 +4,6 @@ import json
 import subprocess
 from pathlib import Path
 import tempfile
-import tomllib
 import unittest
 from unittest.mock import MagicMock, patch
 import deploy
@@ -83,13 +82,20 @@ class DeployTests(unittest.TestCase):
         self.assertIn('--control-host 127.0.0.1', script)
         self.assertEqual(subprocess.run(['bash', '-n'], input=script, text=True).returncode, 0)
 
+    def test_saves_profiles_and_makes_the_first_the_default(self):
+        with patch.object(deploy, 'run') as run:
+            deploy.save_profiles({'grover-a': 22451, 'grover-b': 22452})
+        calls = [call.args[1:] for call in run.call_args_list]
+        self.assertEqual(calls, [
+            ('profile', 'set', 'grover-a', '--server', '127.0.0.1:22451', '--insecure-control'),
+            ('profile', 'set', 'grover-b', '--server', '127.0.0.1:22452', '--insecure-control'),
+            ('profile', 'use', 'grover-a')])
+
     def test_nodes_ports_and_routes(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 's.ssh'
             path.write_text('Host bastion\n  HostName x\nHost grover-b\nHost grover-a\n')
             self.assertEqual(deploy.nodes_in(path), ['grover-a', 'grover-b'])
-        config = tomllib.loads(deploy.cli_config({'grover-a': 22451, 'grover-b': 22452}))
-        self.assertEqual(config['profiles']['grover-b']['server_url'], '127.0.0.1:22452')
         routes = deploy.routes('a', 'r', 'b')
         self.assertEqual(routes, {'direct': ('a', None, 'b'), 'via-relay': ('a', 'r', 'b')})
 

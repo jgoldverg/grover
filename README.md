@@ -99,7 +99,8 @@ grover route close uc-tacc
 ```sh
 grover job list --route uc-tacc          # or --node uc
 grover job watch <id> --route uc-tacc
-grover job get <id> --node tacc          # destination's receive-side view
+grover job get <id> --route uc-tacc      # metrics from both ends and what limits the transfer
+grover job get <id> --node tacc          # only the destination's receive-side view
 grover job get <id> --route uc-tacc --files
 grover job tune <id> --route uc-tacc -c 16 -P 8    # applies to files that start afterwards
 grover job abort <id> --route uc-tacc
@@ -216,6 +217,11 @@ Read them remotely with `grover job history list|get|snapshots|energy --node <n>
   file:line. `--log-format json` gives machine-readable logs.
 - `grover job get <id> --route r` shows running and failed files with their errors.
   The same id on the destination node (`--node dst`) shows what actually arrived.
+- `grover job get` and `job watch` end with `limited by`: receiver disk or CPU,
+  source, UDP window, or network. Sender and receiver times are summed over
+  streams, so compare them with each other, not with the clock. Kernel numbers
+  (TCP statistics, UDP socket drops) need Linux; elsewhere they read zero. With
+  `--json` the result is a list with one job per node.
 - `grover route status r` shows each relay hop's byte counters, connections, and errors.
 - Errors from the destination (bad path, disk full) are reported back on the data
   connection and show up in the job's error text as `destination error: ...`.

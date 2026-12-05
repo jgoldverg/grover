@@ -102,3 +102,6 @@ func (st *SackTracker) Snapshot(limit int, dst []SackRange) (uint32, []SackRange
 	dst = append(dst, st.gaps[:limit]...)
 	return st.ackSeq, dst
 }
+
+// Gaps is the number of holes below the highest sequence received.
+func (st *SackTracker) Gaps() int { return len(st.gaps) }

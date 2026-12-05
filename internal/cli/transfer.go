@@ -161,41 +161,69 @@ func runTransfer(cmd *cobra.Command, a *app, o *transferOpts, args []string) err
 
 // watchJob shows live progress until the job ends.
 func watchJob(ctx context.Context, a *app, c *client.Conn, id string, interval time.Duration, out io.Writer) (*pb.Job, error) {
-	tty := isTTY(out) && !a.jsonOut
+	live := isTTY(out) && !a.jsonOut
+	view := newScreen(out)
 	var lastPrint time.Time
-	final, err := orchestrate.Watch(ctx, c, id, interval, pb.FileView_FILE_VIEW_NONE, func(j *pb.Job) {
+	var prev ends
+	var peerRetry time.Time // when to ask an unresponsive receiving node again
+	return orchestrate.Watch(ctx, c, id, interval, pb.FileView_FILE_VIEW_NONE, func(j *pb.Job) {
 		switch {
 		case a.jsonOut:
-		case tty:
-			fmt.Fprintf(out, "\r\033[K%s", progressLine(j))
+		case live && j.GetRole() == pb.EndpointRole_ENDPOINT_ROLE_SOURCE && !orchestrate.IsTerminal(j.State):
+			now := ends{src: j}
+			if start := time.Now(); start.After(peerRetry) {
+				now = a.bothEnds(ctx, j)
+				if now.dst == nil && time.Since(start) >= peerTimeout {
+					peerRetry = time.Now().Add(30 * time.Second)
+				}
+			}
+			var recent ends
+			if prev.src != nil {
+				recent = now.subtract(prev)
+			}
+			view.draw(now.liveLines(recent))
+			prev = now
+		case live:
+			view.draw([]string{progressLine(j)})
 		case time.Since(lastPrint) >= 10*time.Second || orchestrate.IsTerminal(j.State):
 			fmt.Fprintln(out, progressLine(j))
 			lastPrint = time.Now()
 		}
 	})
-	if tty {
-		fmt.Fprintln(out)
-	}
-	return final, err
 }
 
 // reportFinal prints the result and turns a failed job into a non-zero exit.
 func reportFinal(a *app, out io.Writer, c *client.Conn, j *pb.Job, files bool) error {
-	if files || j.State != pb.RuntimeState_RUNTIME_STATE_DONE {
-		if full, err := c.Transfers.GetJob(context.Background(), &pb.GetJobRequest{JobId: j.JobId, Files: fileView(files)}); err == nil {
-			j = full
-		}
+	e := ends{src: j}
+	if full, err := a.getBoth(context.Background(), c, j.JobId, fileView(files)); err == nil {
+		e = full
 	}
-	if a.jsonOut {
-		if err := printProto(out, j); err != nil {
-			return err
-		}
-	} else {
-		printJobSummary(out, j)
+	if err := a.printEnds(out, e); err != nil {
+		return err
 	}
 	if j.State != pb.RuntimeState_RUNTIME_STATE_DONE {
 		return errorf("job %s %s", j.JobId, stateName(j.State))
 	}
+	return nil
+}
+
+// printEnds prints a job with the metrics of both nodes. JSON is one object
+// per node.
+func (a *app) printEnds(out io.Writer, e ends) error {
+	job := e.src
+	if job == nil {
+		job = e.dst
+	}
+	if a.jsonOut {
+		list := &pb.JobList{}
+		for _, j := range []*pb.Job{e.src, e.dst} {
+			if j != nil {
+				list.Jobs = append(list.Jobs, j)
+			}
+		}
+		return printProto(out, list)
+	}
+	printJobSummary(out, job, e.metricLines())
 	return nil
 }
 

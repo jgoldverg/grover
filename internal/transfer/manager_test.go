@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -348,5 +349,93 @@ func TestPlanAndPaths(t *testing.T) {
 	}
 	if r := splitRanges(2, 8); len(r) != 2 {
 		t.Fatalf("ranges %+v", r)
+	}
+}
+
+func TestMetricsFromBothEnds(t *testing.T) {
+	for _, proto := range []pb.DataProtocol{pb.DataProtocol_DATA_PROTOCOL_TCP, pb.DataProtocol_DATA_PROTOCOL_UDP} {
+		t.Run(proto.String(), func(t *testing.T) {
+			src, dst, _ := pairOverNetwork(t, proto)
+			const size = 20 << 20
+			if _, err := src.StartJob(context.Background(), &pb.StartJobRequest{JobId: "m", SessionId: "s1", Destination: t.TempDir(),
+				Sources: []string{SyntheticSource(size, "x.bin")}, Tuning: &pb.Tuning{Parallelism: 2, UdpWindowPackets: 256}}); err != nil {
+				t.Fatal(err)
+			}
+			s := waitJob(t, src, "m")
+			d, err := dst.GetJob("m", pb.FileView_FILE_VIEW_NONE)
+			if err != nil || s.State != pb.RuntimeState_RUNTIME_STATE_DONE {
+				t.Fatalf("%v %v", s, err)
+			}
+			if s.BytesDone != size || s.Send.BytesConfirmed != size || d.BytesDone != size {
+				t.Errorf("done=%d confirmed=%d received=%d, want %d", s.BytesDone, s.Send.BytesConfirmed, d.BytesDone, size)
+			}
+			if s.Send.SendSeconds <= 0 || s.Send.ConfirmSeconds <= 0 || d.Receive.WaitSeconds <= 0 || d.Receive.WriteSeconds <= 0 || d.Receive.SyncSeconds <= 0 {
+				t.Errorf("missing times: send %v receive %v", s.Send, d.Receive)
+			}
+			if proto == pb.DataProtocol_DATA_PROTOCOL_TCP {
+				return
+			}
+			if s.Send.InflightBytes != 0 || s.Send.WindowBytes != 0 || d.Receive.Gaps != 0 || d.Receive.QueuePackets != 0 {
+				t.Errorf("gauges should return to zero: %v %v", s.Send, d.Receive)
+			}
+			if s.Send.WindowSeconds <= 0 || s.Send.RttMinMs <= 0 || s.Send.AcksReceived == 0 || d.Receive.AcksSent < s.Send.AcksReceived {
+				t.Errorf("sender: %v receiver: %v", s.Send, d.Receive)
+			}
+			if resent := s.Send.RetransmitsGap + s.Send.RetransmitsTimeout; resent != s.Retransmits {
+				t.Errorf("causes add up to %d, total is %d", resent, s.Retransmits)
+			}
+			if d.Receive.Packets == 0 || d.Receive.Packets > s.Send.PacketsSent {
+				t.Errorf("received %d of %d packets", d.Receive.Packets, s.Send.PacketsSent)
+			}
+		})
+	}
+}
+
+func TestParseSocketDrops(t *testing.T) {
+	table := `   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+  512: 00000000:7531 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 12345 2 0000000000000000 4711
+  513: 00000000:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 12346 2 0000000000000000 9
+`
+	if got := parseSocketDrops(table, 30001); got != 4711 {
+		t.Fatalf("got %d", got)
+	}
+	if got := parseSocketDrops(table, 1); got != 0 {
+		t.Fatalf("got %d", got)
+	}
+}
+
+// Due ACKs are sent when a read times out, so packets that are already waiting
+// must not hide a deadline that has passed.
+func TestChanTransportDeadlineBeatsWaitingPackets(t *testing.T) {
+	ch := make(chan udpPacket, 1)
+	ch <- udpPacket{data: []byte("x")}
+	tr := &chanTransport{ch: ch, clock: new(receiveClock)}
+	_ = tr.SetReadDeadline(time.Now().Add(-time.Second))
+	if _, _, err := tr.ReadPacket(make([]byte, 8)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+	_ = tr.SetReadDeadline(time.Now().Add(time.Second))
+	if n, _, err := tr.ReadPacket(make([]byte, 8)); n != 1 || err != nil {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+}
+
+func TestFinishedFileReleasesQueueKeepsDrops(t *testing.T) {
+	r := newReceiver("", nil)
+	h := r.begin(receiveInfo{JobID: "q", RelativePath: "x", Protocol: pb.DataProtocol_DATA_PROTOCOL_UDP})
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	q := &udpSession{ch: make(chan udpPacket, 4)}
+	q.dropped.Store(7)
+	h.setQueue(q, conn)
+	h.Done(nil)
+	if h.s.queue != nil {
+		t.Error("finished file still holds its packet queue")
+	}
+	if m := h.j.snapshot(pb.FileView_FILE_VIEW_NONE).Receive; m.QueueDrops != 7 || m.QueueCapacity != 0 {
+		t.Errorf("%v", m)
 	}
 }

@@ -18,8 +18,10 @@ type job struct {
 	routeID     string
 	sessionID   string
 	destination string
+	destControl string  // control address of the receiving node, if known
 	target      *target // nil for local copies
 	counters    *metrics.Counters
+	tcp         tcpTracker
 	history     *jobHistory
 	cancel      context.CancelFunc
 	startedAt   time.Time
@@ -135,6 +137,7 @@ func (p streamProgress) Done(err error) {
 // sample refreshes current throughput for the job and its running streams.
 // It runs on one ticker so readers never disturb the measurement.
 func (j *job) sample(now time.Time) {
+	j.tcp.sample()
 	var total uint64
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -162,26 +165,28 @@ func (j *job) render(view pb.FileView, final bool) *pb.Job {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	out := &pb.Job{
-		JobId:             j.id,
-		RouteId:           j.routeID,
-		SessionId:         j.sessionID,
-		Role:              pb.EndpointRole_ENDPOINT_ROLE_SOURCE,
-		State:             j.state,
-		Destination:       j.destination,
-		Tuning:            j.tuning.PB(),
-		FilesTotal:        uint32(len(j.files)),
-		FilesDone:         uint32(j.done),
-		FilesFailed:       uint32(j.failed),
-		FilesActive:       uint32(j.active),
-		NetworkBytes:      c.BytesSent + c.BytesRetransmit,
-		DiskReadBytes:     c.DiskRead,
-		DiskWriteBytes:    c.DiskWrite,
-		Retransmits:       c.Retransmits,
-		RttMs:             c.RTTMs,
-		CurrentBps:        j.rate.bps,
-		StartedAtUnixNano: j.startedAt.UnixNano(),
-		SampledAtUnixNano: now.UnixNano(),
-		Error:             j.err,
+		JobId:              j.id,
+		RouteId:            j.routeID,
+		SessionId:          j.sessionID,
+		Role:               pb.EndpointRole_ENDPOINT_ROLE_SOURCE,
+		State:              j.state,
+		Destination:        j.destination,
+		Tuning:             j.tuning.PB(),
+		FilesTotal:         uint32(len(j.files)),
+		FilesDone:          uint32(j.done),
+		FilesFailed:        uint32(j.failed),
+		FilesActive:        uint32(j.active),
+		NetworkBytes:       c.BytesSent + c.BytesRetransmit,
+		DiskReadBytes:      c.DiskRead,
+		DiskWriteBytes:     c.DiskWrite,
+		Retransmits:        c.Retransmits,
+		RttMs:              c.RTTMs,
+		CurrentBps:         j.rate.bps,
+		StartedAtUnixNano:  j.startedAt.UnixNano(),
+		SampledAtUnixNano:  now.UnixNano(),
+		Error:              j.err,
+		DestinationControl: j.destControl,
+		Send:               j.sendMetrics(c),
 	}
 	if j.target != nil {
 		out.Protocol = j.target.protocol
@@ -215,6 +220,21 @@ func (j *job) render(view pb.FileView, final bool) *pb.Job {
 		out.AverageBps = float64(out.BytesDone) / secs
 	}
 	return out
+}
+
+func (j *job) sendMetrics(c metrics.Snapshot) *pb.SendMetrics {
+	m := &pb.SendMetrics{
+		SourceSeconds: c.Phases[metrics.Source].Seconds(), SendSeconds: c.Phases[metrics.Send].Seconds(),
+		WindowSeconds: c.Phases[metrics.Window].Seconds(), ConfirmSeconds: c.Phases[metrics.Confirm].Seconds(),
+		BytesConfirmed: c.Confirmed, InflightBytes: c.Inflight, WindowBytes: c.Window,
+		RttMinMs: c.RTTMinMs, RttLastMs: c.RTTLastMs, RttMaxMs: c.RTTMaxMs,
+		PacketsSent: c.PacketsSent, RetransmitsGap: c.ResentGap, RetransmitsTimeout: c.ResentTimeout,
+		AcksReceived: c.AcksIn, AckBytes: c.AckInBytes,
+	}
+	if j.target != nil && j.target.protocol == pb.DataProtocol_DATA_PROTOCOL_TCP {
+		j.tcp.fill(m)
+	}
+	return m
 }
 
 func includeFile(view pb.FileView, state pb.RuntimeState) bool {

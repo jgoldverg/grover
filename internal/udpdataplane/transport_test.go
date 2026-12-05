@@ -19,16 +19,14 @@ func TestUDPConnTransportWriteBatchReadBatch(t *testing.T) {
 	}
 	defer clientConn.Close()
 
+	var _ batchWriter = (*UDPConnTransport)(nil)
 	client := NewUDPConnTransport(clientConn)
 	server := NewUDPConnTransport(serverConn)
 	if err := server.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 
-	sent, err := client.WriteBatch([]PacketBuffer{
-		{Bytes: []byte("one")},
-		{Bytes: []byte("two")},
-	}, nil)
+	sent, err := client.WriteBatch([][]byte{[]byte("one"), []byte("two")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,12 +38,12 @@ func TestUDPConnTransportWriteBatchReadBatch(t *testing.T) {
 		{Bytes: make([]byte, 16)},
 		{Bytes: make([]byte, 16)},
 	}
-	got, err := server.ReadBatch(bufs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != 2 {
-		t.Fatalf("read %d packets, want 2", got)
+	for got := 0; got < 2; { // one at a time except on Linux
+		n, err := server.ReadBatch(bufs[got:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		got += n
 	}
 	if string(bufs[0].Bytes[:bufs[0].N]) != "one" {
 		t.Fatalf("first packet = %q", string(bufs[0].Bytes[:bufs[0].N]))

@@ -219,14 +219,6 @@ func fromJSON(j routeJSON) *pb.Route {
 	}
 }
 
-// ProtocolName is the lowercase name used in JSON, flags and output.
-func ProtocolName(p pb.DataProtocol) string {
-	if p == pb.DataProtocol_DATA_PROTOCOL_UDP {
-		return "udp"
-	}
-	return "tcp"
-}
-
 func ParseProtocol(s string) (pb.DataProtocol, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "", "tcp":
@@ -235,14 +227,6 @@ func ParseProtocol(s string) (pb.DataProtocol, error) {
 		return pb.DataProtocol_DATA_PROTOCOL_UDP, nil
 	}
 	return 0, fmt.Errorf("protocol must be tcp or udp, got %q", s)
-}
-
-// OriginName is "source" or "destination".
-func OriginName(o pb.ConnectionOrigin) string {
-	if o == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION {
-		return "destination"
-	}
-	return "source"
 }
 
 func ParseOrigin(s string) (pb.ConnectionOrigin, error) {

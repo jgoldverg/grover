@@ -3,399 +3,154 @@ package udpdataplane
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
+	"log/slog"
 	"net"
-	"os"
 	"runtime"
-	"strings"
 	"syscall"
 	"time"
 
-	"github.com/jgoldverg/grover/internal/udpwire"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
-	"log/slog"
 )
 
-// Transport abstracts the underlying UDP connection mechanics so the data plane
-// logic can be exercised without depending directly on net.UDPConn.
+const (
+	writeTimeout    = 2 * time.Second
+	enobufsInterval = 5 * time.Millisecond
+)
+
+// Transport is a UDP socket, or a share of one. remote is ignored by connected
+// sockets.
 type Transport interface {
-	WritePacket(packet []byte, remote *net.UDPAddr) (int, error)
 	ReadPacket(buf []byte) (int, *net.UDPAddr, error)
+	WritePacket(packet []byte, remote *net.UDPAddr) (int, error)
 	SetReadDeadline(time.Time) error
 	SetWriteDeadline(time.Time) error
-	RemoteAddr() *net.UDPAddr
 }
 
-type PacketBuffer struct {
-	Bytes []byte
-	Addr  *net.UDPAddr
-	N     int
+// batchWriter is a Transport that can write many packets in one system call.
+type batchWriter interface {
+	WriteBatch(packets [][]byte) (int, error)
 }
 
-type BatchTransport interface {
-	ReadBatch([]PacketBuffer) (int, error)
-	WriteBatch([]PacketBuffer, *net.UDPAddr) (int, error)
-}
-
-// UDPConnTransport adapts a *net.UDPConn to the Transport interface.
+// UDPConnTransport is a Transport over a UDP socket.
 type UDPConnTransport struct {
-	conn *net.UDPConn
+	*net.UDPConn
 }
 
-// NewUDPConnTransport wraps conn so it satisfies Transport.
-func NewUDPConnTransport(conn *net.UDPConn) *UDPConnTransport {
-	if conn == nil {
-		return nil
-	}
-	return &UDPConnTransport{conn: conn}
-}
-
-func (t *UDPConnTransport) WritePacket(packet []byte, remote *net.UDPAddr) (int, error) {
-	if t.conn == nil {
-		return 0, net.ErrClosed
-	}
-	if t.conn.RemoteAddr() != nil {
-		return t.conn.Write(packet)
-	}
-	if remote != nil {
-		return t.conn.WriteToUDP(packet, remote)
-	}
-	return 0, fmt.Errorf("udp transport requires remote address for unconnected socket")
-}
+func NewUDPConnTransport(conn *net.UDPConn) *UDPConnTransport { return &UDPConnTransport{conn} }
 
 func (t *UDPConnTransport) ReadPacket(buf []byte) (int, *net.UDPAddr, error) {
-	if t.conn.RemoteAddr() != nil {
-		n, err := t.conn.Read(buf)
-		if err != nil {
-			return n, nil, err
-		}
-		if addr, ok := t.conn.RemoteAddr().(*net.UDPAddr); ok {
-			return n, addr, nil
-		}
-		return n, nil, nil
-	}
-	return t.conn.ReadFromUDP(buf)
+	return t.ReadFromUDP(buf)
 }
 
-func (t *UDPConnTransport) WriteBatch(buffers []PacketBuffer, remote *net.UDPAddr) (int, error) {
-	if t.conn == nil {
-		return 0, net.ErrClosed
+func (t *UDPConnTransport) WritePacket(p []byte, remote *net.UDPAddr) (int, error) {
+	if t.RemoteAddr() != nil {
+		return t.Write(p)
 	}
+	return t.WriteToUDP(p, remote)
+}
+
+// WriteBatch writes packets to a connected socket and returns how many were
+// written. Only Linux (sendmmsg) does better than one at a time.
+func (t *UDPConnTransport) WriteBatch(packets [][]byte) (int, error) {
 	if runtime.GOOS != "linux" {
-		return t.writeBatchLoop(buffers, remote)
-	}
-	connectedRemote, _ := t.conn.RemoteAddr().(*net.UDPAddr)
-	messages := make([]ipv4.Message, 0, len(buffers))
-	for _, buf := range buffers {
-		if len(buf.Bytes) == 0 {
-			continue
-		}
-		addr := buf.Addr
-		if addr == nil {
-			addr = remote
-		}
-		if addr == nil && connectedRemote != nil {
-			addr = connectedRemote
-		}
-		if t.conn.RemoteAddr() == nil && addr == nil {
-			return 0, fmt.Errorf("udp transport requires remote address for unconnected socket")
-		}
-		messages = append(messages, ipv4.Message{
-			Buffers: [][]byte{buf.Bytes},
-			Addr:    addr,
-		})
-	}
-	if len(messages) == 0 {
-		return 0, nil
-	}
-
-	written := 0
-	for written < len(messages) {
-		n, err := t.writeBatchMessages(messages[written:])
-		written += n
-		if err != nil {
-			return written, err
-		}
-		if n == 0 {
-			return written, io.ErrNoProgress
-		}
-	}
-	return written, nil
-}
-
-func (t *UDPConnTransport) writeBatchLoop(buffers []PacketBuffer, remote *net.UDPAddr) (int, error) {
-	written := 0
-	for i := range buffers {
-		if len(buffers[i].Bytes) == 0 {
-			continue
-		}
-		addr := buffers[i].Addr
-		if addr == nil {
-			addr = remote
-		}
-		n, err := t.WritePacket(buffers[i].Bytes, addr)
-		if n > 0 {
-			written++
-		}
-		if err != nil {
-			return written, err
-		}
-	}
-	return written, nil
-}
-
-func (t *UDPConnTransport) ReadBatch(buffers []PacketBuffer) (int, error) {
-	if t.conn == nil {
-		return 0, net.ErrClosed
-	}
-	if runtime.GOOS != "linux" {
-		return t.readBatchLoop(buffers)
-	}
-	messages := make([]ipv4.Message, 0, len(buffers))
-	indexes := make([]int, 0, len(buffers))
-	for i := range buffers {
-		if len(buffers[i].Bytes) == 0 {
-			continue
-		}
-		messages = append(messages, ipv4.Message{Buffers: [][]byte{buffers[i].Bytes}})
-		indexes = append(indexes, i)
-	}
-	if len(messages) == 0 {
-		return 0, nil
-	}
-
-	n, err := t.readBatchMessages(messages)
-	for i := 0; i < n && i < len(indexes); i++ {
-		idx := indexes[i]
-		buffers[idx].N = messages[i].N
-		if addr, ok := messages[i].Addr.(*net.UDPAddr); ok {
-			buffers[idx].Addr = addr
-		}
-	}
-	return n, err
-}
-
-func (t *UDPConnTransport) readBatchLoop(buffers []PacketBuffer) (int, error) {
-	read := 0
-	for i := range buffers {
-		if len(buffers[i].Bytes) == 0 {
-			continue
-		}
-		n, addr, err := t.ReadPacket(buffers[i].Bytes)
-		if n > 0 {
-			buffers[i].N = n
-			buffers[i].Addr = addr
-			read++
-		}
-		if err != nil {
-			return read, err
-		}
-	}
-	return read, nil
-}
-
-func (t *UDPConnTransport) writeBatchMessages(messages []ipv4.Message) (int, error) {
-	if t.useIPv6(messages) {
-		msgs := make([]ipv6.Message, len(messages))
-		for i := range messages {
-			msgs[i] = ipv6.Message(messages[i])
-		}
-		return ipv6.NewPacketConn(t.conn).WriteBatch(msgs, 0)
-	}
-	return ipv4.NewPacketConn(t.conn).WriteBatch(messages, 0)
-}
-
-func (t *UDPConnTransport) readBatchMessages(messages []ipv4.Message) (int, error) {
-	if t.useIPv6(messages) {
-		msgs := make([]ipv6.Message, len(messages))
-		for i := range messages {
-			msgs[i] = ipv6.Message(messages[i])
-		}
-		n, err := ipv6.NewPacketConn(t.conn).ReadBatch(msgs, 0)
-		for i := 0; i < n && i < len(messages); i++ {
-			messages[i] = ipv4.Message(msgs[i])
-		}
-		return n, err
-	}
-	return ipv4.NewPacketConn(t.conn).ReadBatch(messages, 0)
-}
-
-func (t *UDPConnTransport) useIPv6(messages []ipv4.Message) bool {
-	if addr, ok := t.conn.RemoteAddr().(*net.UDPAddr); ok && addr != nil {
-		return addr.IP.To4() == nil
-	}
-	for i := range messages {
-		if addr, ok := messages[i].Addr.(*net.UDPAddr); ok && addr != nil {
-			return addr.IP.To4() == nil
-		}
-	}
-	if addr, ok := t.conn.LocalAddr().(*net.UDPAddr); ok && addr != nil {
-		return addr.IP.To4() == nil
-	}
-	return false
-}
-
-func (t *UDPConnTransport) SetReadDeadline(ts time.Time) error {
-	return t.conn.SetReadDeadline(ts)
-}
-
-func (t *UDPConnTransport) SetWriteDeadline(ts time.Time) error {
-	return t.conn.SetWriteDeadline(ts)
-}
-
-func (t *UDPConnTransport) RemoteAddr() *net.UDPAddr {
-	if addr, ok := t.conn.RemoteAddr().(*net.UDPAddr); ok {
-		return addr
-	}
-	return nil
-}
-
-func setReadDeadline(ctx context.Context, transport Transport) error {
-	if transport == nil {
-		return nil
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		return transport.SetReadDeadline(deadline)
-	}
-	return transport.SetReadDeadline(time.Now().Add(defaultReadTimeout))
-}
-
-func setWriteDeadline(ctx context.Context, transport Transport) error {
-	if transport == nil {
-		return nil
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		return transport.SetWriteDeadline(deadline)
-	}
-	return transport.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
-}
-
-func payloadSizeFromMTU(mtu int) int {
-	if mtu <= 0 {
-		mtu = 1500
-	}
-	payload := mtu - udpwire.DataHeaderLen - 4
-	if payload < 256 {
-		payload = 256
-	}
-	return payload
-}
-
-func isClosedNetworkError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) {
-		return true
-	}
-	return strings.Contains(err.Error(), "use of closed network connection")
-}
-
-func writePacketWithRetry(ctx context.Context, transport Transport, remote *net.UDPAddr, packet []byte) error {
-	for {
-		if err := setWriteDeadline(ctx, transport); err != nil {
-			return err
-		}
-		if _, err := transport.WritePacket(packet, remote); err != nil {
-			if isNoBufferSpaceErr(err) {
-				slog.Debug("udp write hit ENOBUFS, backing off", "error", err)
-				if err := waitForRetry(ctx, enobufsRetryInterval); err != nil {
-					return err
-				}
-				continue
+		for i, p := range packets {
+			if _, err := t.Write(p); err != nil {
+				return i, err
 			}
-			return err
 		}
-		return nil
+		return len(packets), nil
 	}
+	msgs := make([]ipv4.Message, len(packets))
+	for i, p := range packets {
+		msgs[i] = ipv4.Message{Buffers: [][]byte{p}, Addr: t.RemoteAddr()}
+	}
+	if isIPv6(t.RemoteAddr()) {
+		return ipv6.NewPacketConn(t.UDPConn).WriteBatch(msgs, 0)
+	}
+	return ipv4.NewPacketConn(t.UDPConn).WriteBatch(msgs, 0)
 }
 
-func writeBatchWithRetry(ctx context.Context, transport Transport, remote *net.UDPAddr, packets []PacketBuffer) error {
+// PacketBuffer is one slot of a batch read.
+type PacketBuffer struct {
+	Bytes []byte
+	N     int
+	Addr  *net.UDPAddr
+}
+
+// ReadBatch waits for packets and returns how many slots it filled. Only Linux
+// (recvmmsg) fills more than one.
+func (t *UDPConnTransport) ReadBatch(slots []PacketBuffer) (int, error) {
+	if runtime.GOOS != "linux" {
+		n, addr, err := t.ReadFromUDP(slots[0].Bytes)
+		if err != nil {
+			return 0, err
+		}
+		slots[0].N, slots[0].Addr = n, addr
+		return 1, nil
+	}
+	msgs := make([]ipv4.Message, len(slots))
+	for i := range slots {
+		msgs[i].Buffers = [][]byte{slots[i].Bytes}
+	}
+	var n int
+	var err error
+	if isIPv6(t.LocalAddr()) {
+		n, err = ipv6.NewPacketConn(t.UDPConn).ReadBatch(msgs, 0)
+	} else {
+		n, err = ipv4.NewPacketConn(t.UDPConn).ReadBatch(msgs, 0)
+	}
+	for i := 0; i < n; i++ {
+		slots[i].N = msgs[i].N
+		slots[i].Addr, _ = msgs[i].Addr.(*net.UDPAddr)
+	}
+	return max(n, 0), err
+}
+
+func isIPv6(a net.Addr) bool {
+	u, ok := a.(*net.UDPAddr)
+	return ok && u != nil && u.IP.To4() == nil
+}
+
+// writePackets writes packets in order, waiting when the kernel has no buffer
+// space.
+func writePackets(ctx context.Context, t Transport, packets [][]byte) error {
+	batch, canBatch := t.(batchWriter)
 	for len(packets) > 0 {
-		if err := setWriteDeadline(ctx, transport); err != nil {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			deadline = time.Now().Add(writeTimeout)
+		}
+		if err := t.SetWriteDeadline(deadline); err != nil {
 			return err
 		}
-		if bt, ok := transport.(BatchTransport); ok {
-			n, err := bt.WriteBatch(packets, remote)
-			if n > 0 {
-				packets = packets[n:]
-			}
-			if err != nil {
-				if isNoBufferSpaceErr(err) {
-					slog.Debug("udp batch write hit ENOBUFS, backing off", "error", err)
-					if err := waitForRetry(ctx, enobufsRetryInterval); err != nil {
-						return err
-					}
-					continue
-				}
-				return err
-			}
-			if n == 0 {
-				return io.ErrNoProgress
-			}
-			continue
+		n, err := 1, error(nil)
+		if canBatch && len(packets) > 1 {
+			n, err = batch.WriteBatch(packets)
+			n = max(n, 0)
+		} else if _, err = t.WritePacket(packets[0], nil); err != nil {
+			n = 0
 		}
-		if _, err := transport.WritePacket(packets[0].Bytes, firstNonNilAddr(packets[0].Addr, remote)); err != nil {
-			if isNoBufferSpaceErr(err) {
-				slog.Debug("udp write hit ENOBUFS, backing off", "error", err)
-				if err := waitForRetry(ctx, enobufsRetryInterval); err != nil {
-					return err
-				}
-				continue
+		packets = packets[n:]
+		switch {
+		case errors.Is(err, syscall.ENOBUFS):
+			slog.Debug("udp write hit ENOBUFS, backing off", "error", err)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(enobufsInterval):
 			}
+		case err != nil:
 			return err
+		case n == 0:
+			return io.ErrNoProgress
 		}
-		packets = packets[1:]
 	}
 	return nil
 }
 
-func firstNonNilAddr(addr, fallback *net.UDPAddr) *net.UDPAddr {
-	if addr != nil {
-		return addr
-	}
-	return fallback
-}
-
-func waitForRetry(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		d = time.Millisecond
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
-func isNoBufferSpaceErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, syscall.ENOBUFS) {
-		return true
-	}
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
-		if errors.Is(opErr.Err, syscall.ENOBUFS) {
-			return true
-		}
-		var sysErr *os.SyscallError
-		if errors.As(opErr.Err, &sysErr) {
-			return errors.Is(sysErr.Err, syscall.ENOBUFS)
-		}
-	}
-	return strings.Contains(strings.ToLower(err.Error()), "no buffer space")
-}
-
-func udpAddrEqual(a, b *net.UDPAddr) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	return a.IP.Equal(b.IP) && a.Port == b.Port
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }

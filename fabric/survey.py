@@ -423,9 +423,8 @@ def bring_up(ssh_config, install=True):
     """Deploy groverd everywhere, connect this machine, and prepare every route."""
     if install:
         grover_deploy.deploy(ssh_config, HOST_SYSCTLS)
-    cli, ports = grover_deploy.connect(ssh_config)
-    grover_deploy.prepare_routes(cli, grover_deploy.routes("grover-a", "grover-relay", "grover-b"))
-    print(f"\nUse:  bin/grover --config {cli.relative_to(ROOT)} ...")
+    grover_deploy.connect(ssh_config)
+    grover_deploy.prepare_routes(grover_deploy.routes("grover-a", "grover-relay", "grover-b"))
 
 
 def main():

@@ -13,12 +13,13 @@ and prepares every route. No scheduler checkout is required. It starts no transf
 | `connect` | Reopen control tunnels and re-prepare routes (e.g. after your laptop sleeps) |
 
 `deploy` and `connect` use the config written by `ssh`/`setup`, so they need no
-FABRIC token. Every node runs the same binary, flags and systemd service; the
+FABRIC token. They save the nodes as CLI profiles, make `grover-a` the default
+(undo with `grover profile use <name>`), and install `grover` in Go's bin directory. Every node runs the same binary, flags and systemd service; the
 control API listens on localhost only and is reached through SSH tunnels.
 
 ```sh
 fabric/.venv/bin/python fabric/survey.py deploy --slice-name grover-losa-newy
-bin/grover --config fabric/grover-losa-newy.toml transfer --route via-relay -P 8 \
+grover transfer --route via-relay -P 8 \
   grover-a:synthetic://2147483648/2g.bin grover-b:/home/ubuntu/grover-test
 ```
 

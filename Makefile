@@ -4,7 +4,7 @@ LDFLAGS  := -s -w
 PROTO    := api/proto/grover.proto
 MODULE   := github.com/jgoldverg/grover
 
-.PHONY: all build grover groverd test test-race lint fmt vet proto clean linux
+.PHONY: all build install grover groverd test test-race lint fmt vet proto clean linux
 
 all: build
 
@@ -15,6 +15,10 @@ grover:
 
 groverd:
 	go build -ldflags '$(LDFLAGS)' -o $(BIN)/groverd ./cmd/groverd
+
+# Put the grover CLI on your PATH (Go's bin directory).
+install:
+	go install -ldflags '$(LDFLAGS)' ./cmd/grover
 
 # Cross-compile for Linux nodes (FABRIC, TACC, UC, ...).
 linux:

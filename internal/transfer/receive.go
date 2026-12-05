@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"net"
 	"sort"
 	"strconv"
 	"sync"
@@ -46,6 +47,8 @@ type receiveJob struct {
 	finalize   *time.Timer
 	rate       rateSample
 	stopLoop   chan struct{}
+	sockets    map[int]uint64 // UDP port -> kernel drops when the job first used it
+	sockDrops  uint64         // since then
 }
 
 type receiveFile struct {
@@ -60,6 +63,9 @@ type receiveStream struct {
 	bytesDone        atomic.Uint64
 	state            pb.RuntimeState
 	err              string
+	clock            receiveClock
+	queue            *udpSession // UDP only, while running
+	queueDrops       uint64      // once finished
 }
 
 // receiveInfo identifies one incoming range or UDP file session.
@@ -120,6 +126,7 @@ func (r *receiver) begin(info receiveInfo) *receiveHandle {
 		j.files[info.RelativePath] = f
 	}
 	s := &receiveStream{id: uint64(info.StreamID), offset: info.Offset, size: info.Length, state: pb.RuntimeState_RUNTIME_STATE_RUNNING}
+	s.clock.start = time.Now()
 	f.streams = append(f.streams, s)
 	j.active++
 	return &receiveHandle{r: r, j: j, f: f, s: s}
@@ -132,11 +139,29 @@ func (h *receiveHandle) Add(n int) {
 	h.j.counters.ObserveDiskWrite(n)
 }
 
+// setQueue records where a UDP file's packets wait, so drops are attributed.
+func (h *receiveHandle) setQueue(q *udpSession, conn *net.UDPConn) {
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+	h.j.mu.Lock()
+	defer h.j.mu.Unlock()
+	h.s.queue = q
+	if h.j.sockets == nil {
+		h.j.sockets = map[int]uint64{}
+	}
+	if _, known := h.j.sockets[port]; !known {
+		h.j.sockets[port] = socketDrops(port)
+	}
+}
+
 func (h *receiveHandle) Done(err error) {
+	h.s.clock.stop()
 	j := h.j
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	h.s.state = pb.RuntimeState_RUNTIME_STATE_DONE
+	if h.s.queue != nil { // the job outlives its files; let buffered packets go
+		h.s.queueDrops, h.s.queue = h.s.queue.dropped.Load(), nil
+	}
 	if err != nil {
 		h.s.state, h.s.err = pb.RuntimeState_RUNTIME_STATE_FAILED, err.Error()
 		j.failed++
@@ -159,11 +184,45 @@ func (j *receiveJob) loop() {
 		case now := <-t.C:
 			j.mu.Lock()
 			j.rate.update(now, j.bytes.Load())
+			j.sampleSocketsLocked()
 			j.mu.Unlock()
 			j.history.appendSnapshot(j.snapshot(pb.FileView_FILE_VIEW_NONE))
 			j.history.sampleEnergy(now)
 		}
 	}
+}
+
+func (j *receiveJob) sampleSocketsLocked() {
+	var drops uint64
+	for port, base := range j.sockets {
+		if now := socketDrops(port); now > base {
+			drops += now - base
+		}
+	}
+	j.sockDrops = max(j.sockDrops, drops)
+}
+
+func (j *receiveJob) metricsLocked(c metrics.Snapshot) *pb.ReceiveMetrics {
+	m := &pb.ReceiveMetrics{
+		Packets: c.PacketsReceived, Duplicates: c.Duplicates, OutOfOrder: c.OutOfOrder, Gaps: c.Gaps,
+		SocketDrops: j.sockDrops, AcksSent: c.AcksOut, AckBytes: c.AckOutBytes,
+	}
+	for _, f := range j.files {
+		for _, s := range f.streams {
+			wait, process, write, sync := s.clock.read()
+			m.WaitSeconds += wait.Seconds()
+			m.ProcessSeconds += process.Seconds()
+			m.WriteSeconds += write.Seconds()
+			m.SyncSeconds += sync.Seconds()
+			m.QueueDrops += s.queueDrops
+			if s.queue != nil {
+				m.QueueDrops += s.queue.dropped.Load()
+				m.QueuePackets += uint64(len(s.queue.ch))
+				m.QueueCapacity += uint64(cap(s.queue.ch))
+			}
+		}
+	}
+	return m
 }
 
 func (r *receiver) finish(j *receiveJob) {
@@ -173,6 +232,7 @@ func (r *receiver) finish(j *receiveJob) {
 		return
 	}
 	j.finishedAt = time.Now()
+	j.sampleSocketsLocked()
 	close(j.stopLoop)
 	j.mu.Unlock()
 	j.history.finish(j.snapshot(pb.FileView_FILE_VIEW_ALL))
@@ -250,6 +310,7 @@ func (j *receiveJob) snapshot(view pb.FileView) *pb.Job {
 		StartedAtUnixNano: j.startedAt.UnixNano(),
 		SampledAtUnixNano: now.UnixNano(),
 		Error:             j.lastErr,
+		Receive:           j.metricsLocked(c),
 	}
 	end := now
 	if !j.finishedAt.IsZero() {

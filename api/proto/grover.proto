@@ -253,6 +253,53 @@ enum FileView {
   FILE_VIEW_ALL = 2;
 }
 
+// SendMetrics describe the sending side. Times are summed over streams, so
+// compare them with each other rather than with the clock.
+message SendMetrics {
+  double source_seconds = 1;  // reading the source
+  double send_seconds = 2;    // in socket writes (TCP: blocked on the network)
+  double window_seconds = 3;  // UDP: window full, waiting for ACKs
+  double confirm_seconds = 4; // waiting for the receiver to confirm
+  uint64 bytes_confirmed = 5; // acknowledged by the receiver
+  uint64 inflight_bytes = 6;
+  uint64 window_bytes = 7;
+  double rtt_min_ms = 8;
+  double rtt_last_ms = 9;
+  double rtt_max_ms = 10;
+  // UDP
+  uint64 packets_sent = 11;
+  uint64 retransmits_gap = 12;     // a later packet was acknowledged
+  uint64 retransmits_timeout = 13; // no acknowledgement in time
+  uint64 acks_received = 14;
+  uint64 ack_bytes = 15;
+  // TCP, from the kernel (Linux; first hop only when relayed)
+  uint32 tcp_connections = 16;
+  uint64 tcp_retransmits = 17;
+  double tcp_busy_seconds = 18;
+  double tcp_rwnd_limited_seconds = 19;   // receiver was not reading
+  double tcp_sndbuf_limited_seconds = 20; // send buffer too small
+  double tcp_delivery_rate_bps = 21;      // bytes per second, summed
+}
+
+// ReceiveMetrics describe the receiving side.
+message ReceiveMetrics {
+  double wait_seconds = 1;    // waiting for data
+  double process_seconds = 2; // handling packets (CPU)
+  double write_seconds = 3;
+  double sync_seconds = 4;
+  // UDP
+  uint64 packets = 5;
+  uint64 duplicates = 6;
+  uint64 out_of_order = 7;
+  uint64 gaps = 8;           // holes open now
+  uint64 queue_drops = 9;    // groverd could not keep up
+  uint64 queue_packets = 10; // waiting now
+  uint64 queue_capacity = 11;
+  uint64 socket_drops = 12;  // dropped by the kernel before groverd (Linux)
+  uint64 acks_sent = 13;
+  uint64 ack_bytes = 14;
+}
+
 // Job is a transfer job as seen by one node. role SOURCE is the sending job;
 // role DESTINATION is the receive-side view of the same job id.
 message Job {
@@ -284,6 +331,9 @@ message Job {
   int64 sampled_at_unix_nano = 26;
   string error = 27;
   repeated FileState files = 28;
+  string destination_control = 29; // control address of the receiving node
+  SendMetrics send = 30;           // role SOURCE
+  ReceiveMetrics receive = 31;     // role DESTINATION
 }
 
 message StartJobRequest {

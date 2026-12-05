@@ -39,10 +39,6 @@ func (t *queuedDatagramTransport) SetWriteDeadline(time.Time) error {
 	return nil
 }
 
-func (t *queuedDatagramTransport) RemoteAddr() *net.UDPAddr {
-	return nil
-}
-
 func TestReceiveReturnsIncompleteErrorOnEarlyClose(t *testing.T) {
 	packet := encodeTestDataPacket(t, 77, 1, 1, 0, []byte("hello"))
 	transport := &queuedDatagramTransport{
@@ -55,7 +51,6 @@ func TestReceiveReturnsIncompleteErrorOnEarlyClose(t *testing.T) {
 		Transport:       transport,
 		SessionKey:      77,
 		StreamIDs:       []uint32{1},
-		BufferSize:      1024,
 		ExpectedSize:    10,
 		AckEveryPackets: 1,
 	}, dst)
@@ -79,7 +74,6 @@ func TestReceiveCompletesWhenExpectedBytesAreDurable(t *testing.T) {
 		Transport:       transport,
 		SessionKey:      77,
 		StreamIDs:       []uint32{1},
-		BufferSize:      1024,
 		ExpectedSize:    5,
 		AckEveryPackets: 1,
 	}, dst)
@@ -94,26 +88,6 @@ func TestReceiveCompletesWhenExpectedBytesAreDurable(t *testing.T) {
 	}
 }
 
-func TestEnsureReceiveCompleteAllowsUnknownExpectedSize(t *testing.T) {
-	if err := ensureReceiveComplete(nil, 0); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestEnsureReceiveCompleteRejectsShortDurableBytes(t *testing.T) {
-	writer, err := newDirectPayloadWriter(newRecordingWriterAt(), 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := writer.WritePayload(0, []byte("hello")); err != nil {
-		t.Fatal(err)
-	}
-	err = ensureReceiveComplete(writer, 10)
-	if err == nil {
-		t.Fatal("expected incomplete error")
-	}
-}
-
 func encodeTestDataPacket(t *testing.T, sessionKey, streamID, seq uint32, offset uint64, payload []byte) []byte {
 	t.Helper()
 	buf := make([]byte, udpwire.DataHeaderLen+len(payload)+4)
@@ -123,4 +97,56 @@ func encodeTestDataPacket(t *testing.T, sessionKey, streamID, seq uint32, offset
 		t.Fatal(err)
 	}
 	return buf[:n]
+}
+
+func ackReceiver(everyPackets int, every time.Duration) (*receiver, *receiveStream, *queuedDatagramTransport) {
+	tr := &queuedDatagramTransport{}
+	st := &receiveStream{id: 1, remote: &net.UDPAddr{}, received: udpwire.NewSackTracker(), lastAck: time.Now()}
+	r := &receiver{cfg: ReceiveConfig{Transport: tr, AckEveryPackets: everyPackets, AckEvery: every},
+		streams: map[uint32]*receiveStream{1: st}, ackBuf: make([]byte, 4096)}
+	return r, st, tr
+}
+
+func TestAckAfterPacketCount(t *testing.T) {
+	r, st, _ := ackReceiver(3, time.Hour)
+	for i := 1; i <= 3; i++ {
+		if due := r.ackDue(st, false); due != (i == 3) {
+			t.Fatalf("packet %d: due=%v", i, due)
+		}
+	}
+	r.sendAck(st)
+	if r.ackDue(st, false) {
+		t.Fatal("the count should restart after an ACK")
+	}
+}
+
+func TestAckAfterTimeOrGap(t *testing.T) {
+	r, st, _ := ackReceiver(100, time.Minute)
+	if r.ackDue(st, false) {
+		t.Fatal("too early")
+	}
+	if !r.ackDue(st, true) {
+		t.Fatal("a gap is acknowledged immediately")
+	}
+	st.lastAck = time.Now().Add(-2 * time.Minute)
+	if !r.ackDue(st, false) {
+		t.Fatal("overdue")
+	}
+}
+
+func TestQuietStreamIsAcknowledged(t *testing.T) {
+	r, st, tr := ackReceiver(100, time.Minute)
+	st.lastAck = time.Now().Add(-2 * time.Minute)
+	if r.sendDueAcks(); len(tr.writes) != 0 {
+		t.Fatal("nothing to acknowledge yet")
+	}
+	st.sinceAck = 1
+	if d := r.nextDeadline(context.Background()); d.After(time.Now()) {
+		t.Fatal("the read should time out at once")
+	}
+	r.sendDueAcks()
+	r.sendDueAcks()
+	if len(tr.writes) != 1 {
+		t.Fatalf("sent %d ACKs, want 1", len(tr.writes))
+	}
 }

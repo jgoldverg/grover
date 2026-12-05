@@ -81,7 +81,9 @@ loopback; the script prints the CLI commands to use.
 - The destination node answers `GetJob` for a job id with its receive view.
   Compare it with the source view to see where bytes stopped.
 - `grover route status <route>` shows per-hop relay counters and errors.
-- UDP stalls: look at the job's `retransmits` and `rtt_ms`. A stream fails with
+- `grover job get` shows both ends' metrics and a `limited by` verdict
+  (`cli/metrics.go`); `job history snapshots` shows them per second.
+- UDP stalls: look at resends by cause, receive-queue drops, and ACKs per packet. A stream fails with
   "no feedback from receiver" after 15 s of silence, which names the oldest
   unacked sequence number.
 

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jgoldverg/grover/internal/metrics"
 	"github.com/jgoldverg/grover/internal/wire"
 )
 
@@ -79,18 +80,22 @@ func sendRangeOnce(ctx context.Context, t *FileTask, hdr []byte, r byteRange, bu
 	if err != nil {
 		return 0, err
 	}
+	t.tcp.use(conn)
 	// Unblock reads/writes if the job is cancelled mid-range.
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
 	defer stop()
 
 	readsDisk := !IsSynthetic(t.Plan.SourcePath)
 	var sent int64
-	w := &countingWriter{w: conn, onWrite: func(n int) {
+	spent := func(p metrics.Phase) func(time.Duration) {
+		return func(d time.Duration) { t.Counters.Spent(p, d) }
+	}
+	w := &countingWriter{w: timedWriter{conn, spent(metrics.Send)}, onWrite: func(n int) {
 		sent += int64(n)
 		t.Counters.ObserveSend(n, false)
 		stream.Add(int64(n))
 	}}
-	reader := &countingReader{r: src, onRead: func(n int) {
+	reader := &countingReader{r: timedReader{src, spent(metrics.Source)}, onRead: func(n int) {
 		if readsDisk {
 			t.Counters.ObserveDiskRead(n)
 		}
@@ -106,7 +111,13 @@ func sendRangeOnce(ctx context.Context, t *FileTask, hdr []byte, r byteRange, bu
 		if n != r.length {
 			return fmt.Errorf("source file shrank: sent %d of %d bytes", n, r.length)
 		}
-		return wire.ReadRangeReply(conn)
+		start := time.Now()
+		err = wire.ReadRangeReply(conn)
+		t.Counters.Spent(metrics.Confirm, time.Since(start))
+		if err == nil {
+			t.Counters.ObserveConfirmed(int(r.length))
+		}
+		return err
 	}()
 	switch {
 	case err == nil:
@@ -114,6 +125,7 @@ func sendRangeOnce(ctx context.Context, t *FileTask, hdr []byte, r byteRange, bu
 	case errors.Is(err, wire.ErrRemote):
 		t.Target.conns.Put(conn) // the connection is still in sync
 	default:
+		t.tcp.discard(conn)
 		t.Target.conns.Discard(conn)
 		if ctx.Err() != nil {
 			err = ctx.Err()

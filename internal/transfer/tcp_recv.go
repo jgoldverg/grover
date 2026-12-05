@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/jgoldverg/grover/internal/pb"
 	"github.com/jgoldverg/grover/internal/wire"
@@ -55,7 +56,8 @@ func (r *receiver) receiveRange(src io.Reader, h wire.RangeHeader) (rangeErr, co
 		Protocol: pb.DataProtocol_DATA_PROTOCOL_TCP, FileSize: h.FileSize, StreamID: h.StreamID,
 		Offset: h.Offset, Length: h.Length,
 	})
-	payload := io.LimitReader(src, int64(h.Length))
+	clock := &handle.s.clock
+	payload := io.LimitReader(timedReader{src, func(d time.Duration) { clock.wait.Add(int64(d)) }}, int64(h.Length))
 	f, err := openDestination(h.Destination, h.RelativePath, h.FileSize)
 	if err != nil {
 		handle.Done(err)
@@ -66,7 +68,7 @@ func (r *receiver) receiveRange(src io.Reader, h wire.RangeHeader) (rangeErr, co
 	}
 	bufp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufp)
-	w := &countingWriter{w: fileErrWriter{io.NewOffsetWriter(f, int64(h.Offset))}, onWrite: handle.Add}
+	w := &countingWriter{w: timedWriter{fileErrWriter{io.NewOffsetWriter(f, int64(h.Offset))}, func(d time.Duration) { clock.write.Add(int64(d)) }}, onWrite: handle.Add}
 	n, copyErr := io.CopyBuffer(w, payload, *bufp)
 	if copyErr == nil && n != int64(h.Length) {
 		copyErr = io.ErrUnexpectedEOF
@@ -84,7 +86,7 @@ func (r *receiver) receiveRange(src io.Reader, h wire.RangeHeader) (rangeErr, co
 		handle.Done(copyErr)
 		return nil, copyErr
 	}
-	err = f.Sync()
+	err = timed(&clock.sync, f.Sync)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}

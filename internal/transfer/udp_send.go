@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jgoldverg/grover/internal/metrics"
 	"github.com/jgoldverg/grover/internal/udpdataplane"
 	"github.com/jgoldverg/grover/internal/wire"
 )
@@ -72,7 +73,10 @@ func (udpExecutor) TransferFile(ctx context.Context, t *FileTask) error {
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	if _, err := udpControl(ctx, ctrl, start, key, wire.UDPDone, udpDoneTimeout); err != nil {
+	confirming := time.Now()
+	_, err = udpControl(ctx, ctrl, start, key, wire.UDPDone, udpDoneTimeout)
+	t.Counters.Spent(metrics.Confirm, time.Since(confirming))
+	if err != nil {
 		return fmt.Errorf("udp finish %s: %w", t.Plan.RelativePath, err)
 	}
 	return nil
@@ -100,19 +104,19 @@ func sendUDPStream(ctx context.Context, t *FileTask, addr *net.UDPAddr, key, id 
 		if readsDisk {
 			t.Counters.ObserveDiskRead(n)
 		}
-		stream.Add(int64(n))
 	}}
 	_, err = udpdataplane.Send(ctx, udpdataplane.SendConfig{
-		Transport:       udpdataplane.NewUDPConnTransport(conn),
-		SessionKey:      key,
-		StreamID:        id,
-		BaseOffset:      uint64(r.offset),
-		MTU:             int(t.Tuning.UDPMTU),
-		Collector:       t.Counters,
-		FlowControl:     t.Tuning.UDPFlowControl,
-		WindowPackets:   int(t.Tuning.UDPWindowPackets),
-		BatchPackets:    int(t.Tuning.UDPBatchPackets),
-		RequireFinalAck: true,
+		Transport:     udpdataplane.NewUDPConnTransport(conn),
+		SessionKey:    key,
+		StreamID:      id,
+		BaseOffset:    uint64(r.offset),
+		MTU:           int(t.Tuning.UDPMTU),
+		Collector:     t.Counters,
+		FlowControl:   t.Tuning.UDPFlowControl,
+		WindowPackets: int(t.Tuning.UDPWindowPackets),
+		BatchPackets:  int(t.Tuning.UDPBatchPackets),
+		// Progress means received, not merely sent.
+		OnConfirmed: func(n int) { stream.Add(int64(n)) },
 	}, reader)
 	return err
 }

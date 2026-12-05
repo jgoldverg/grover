@@ -155,7 +155,7 @@ func parseSize(raw string) (uint64, error) {
 }
 
 // printJobSummary prints a multi-line summary of a job.
-func printJobSummary(w io.Writer, j *pb.Job) {
+func printJobSummary(w io.Writer, j *pb.Job, metrics []string) {
 	t := table(w)
 	fmt.Fprintf(t, "job\t%s\n", j.GetJobId())
 	fmt.Fprintf(t, "role\t%s\n", roleName(j.GetRole()))
@@ -173,15 +173,15 @@ func printJobSummary(w io.Writer, j *pb.Job) {
 		fmt.Fprintf(t, "throughput\t%s\n", formatRate(j.GetAverageBps()))
 	}
 	fmt.Fprintf(t, "elapsed\t%s\n", formatDuration(jobElapsed(j)))
-	if j.GetRetransmits() > 0 || j.GetRttMs() > 0 {
-		fmt.Fprintf(t, "udp\t%d retransmits, rtt %.2f ms\n", j.GetRetransmits(), j.GetRttMs())
-	}
 	if tu := j.GetTuning(); tu != nil {
 		fmt.Fprintf(t, "tuning\tconcurrency=%d parallelism=%d chunk=%s", tu.GetConcurrency(), tu.GetParallelism(), formatBytes(tu.GetChunkSizeBytes()))
 		if j.GetProtocol() == pb.DataProtocol_DATA_PROTOCOL_UDP {
 			fmt.Fprintf(t, " mtu=%d window=%d flow=%s", tu.GetUdpMtu(), tu.GetUdpWindowPackets(), tu.GetUdpFlowControl())
 		}
 		fmt.Fprintln(t)
+	}
+	for _, line := range metrics {
+		fmt.Fprintln(t, line)
 	}
 	if j.GetError() != "" {
 		fmt.Fprintf(t, "error\t%s\n", j.GetError())

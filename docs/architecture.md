@@ -121,10 +121,22 @@ Relays route UDP replies using only the session key and stream id in headers
 
 ## UDP reliability (`internal/udpdataplane`)
 
-- **Sender.** Packetize → batch send → track outstanding packets (`Tracker`) →
-  drain status packets → retransmit (`SACKRecovery`).
-  - The flow controller caps in-flight packets/bytes.
-  - The congestion controller (`fixed` or BBR-like) sets the in-flight target.
+Each file answers one question; start with `send.go`.
+
+| File | Question |
+|---|---|
+| `send.go` | What happens to a packet, in order? |
+| `window.go` | How much may be in flight? (`fixed`, `bbr`) |
+| `unacked.go` | What is sent but not acknowledged? RTT samples |
+| `recovery.go` | What is resent, and when? |
+| `receive.go` | What happens to an arriving packet? When is an ACK sent? |
+| `writer.go` | How do payloads reach the file? When is it complete? |
+| `transport.go` | Sockets |
+
+Around it, `transfer/udp_send.go` starts and finishes a file, and
+`transfer/udp_recv.go` reads the socket and queues packets per file.
+
+- **Sender.**
   - RTT is sampled from the newest never-retransmitted packet per ACK (Karn's rule).
   - A packet is not resent again within ~2×SRTT.
   - A stream fails only after 15 s without any receiver feedback.
@@ -135,14 +147,28 @@ Relays route UDP replies using only the session key and stream id in headers
   - After completion: `OnComplete` (fsync + DONE), then a short linger that
     re-ACKs retransmissions.
 
-The pieces (reliability, congestion, flow, pacing) are separate interfaces in
-`sender_contracts.go`, so they can be tuned or replaced one at a time.
+Known problems, and where they are:
+
+- `receive.go` `handle`: `gap` compares with the cumulative ACK, so one hole makes
+  every later packet send an ACK.
+- `writer.go` `merge`: copies the whole segment for every packet.
+- `send.go` `readAck`: polling sets a deadline that has already passed, so it
+  never reads anything.
+- `window.go`: `fixed` never grows. `bbr` has no pacing, startup, or upper bound.
+- `recovery.go`: packets skipped for being sent recently still use up
+  `maxResendPerAck`. Finding holes is packets × ranges.
+- `send.go` `onAck` / `unacked.go`: every ACK walks the whole window.
+- `udp_recv.go`: each packet is allocated and copied twice, and one goroutine
+  handles all streams of a file.
 
 ## Observability
 
 - **Live.** `Job` snapshots (source and destination views), and relay `Forward`
   stats per hop. Current throughput is sampled by one ticker per node, so watching
   a job does not change its numbers.
+- **Metrics.** Each `Job` carries `SendMetrics` or `ReceiveMetrics`: where the
+  time went, plus window, RTT, resends, drops, and ACK counts. The data paths
+  only bump atomics; the CLI fetches both ends and derives the verdict.
 - **Logs.** `slog` key/value lines. Every RPC is logged by an interceptor: debug
   on success, warn with code and message on error.
 - **History.** Per-job directories plus a continuous node `energy.csv` (see

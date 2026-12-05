@@ -201,6 +201,7 @@ func (m *Manager) attachSession(j *job, sid string) error {
 		return err
 	}
 	j.sessionID, j.routeID, j.target = sid, s.GetRouteId(), t
+	j.destControl = s.GetDestinationControl()
 	return nil
 }
 
@@ -242,7 +243,7 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		f.state = pb.RuntimeState_RUNTIME_STATE_RUNNING
 		task := &FileTask{
 			JobID: j.id, RouteID: j.routeID, Plan: f.plan, Destination: j.destination,
-			Target: j.target, Tuning: j.tuning, Counters: j.counters, Progress: fileProgress{j, f},
+			Target: j.target, Tuning: j.tuning, Counters: j.counters, tcp: &j.tcp, Progress: fileProgress{j, f},
 		}
 		j.mu.Unlock()
 
@@ -277,6 +278,7 @@ func (m *Manager) run(ctx context.Context, j *job) {
 func (m *Manager) finish(ctx context.Context, j *job) {
 	cancelled := ctx.Err() != nil // before our own cancel below
 	j.cancel()
+	j.tcp.sample() // before its connections close
 	if j.target != nil && j.target.conns != nil {
 		j.target.conns.Close()
 	}

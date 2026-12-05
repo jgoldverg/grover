@@ -62,10 +62,3 @@ func parseLocations(args []string) (srcs []location, dst location, err error) {
 	}
 	return srcs, dst, nil
 }
-
-func (l location) String() string {
-	if l.Node == "" {
-		return l.Path
-	}
-	return l.Node + ":" + l.Path
-}
