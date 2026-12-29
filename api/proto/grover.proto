@@ -57,6 +57,8 @@ message Tuning {
   uint64 udp_socket_read_bytes = 9;
   uint64 udp_socket_write_bytes = 10;
   string udp_flow_control = 12;      // fixed | bbr
+  uint32 udp_gso_segments = 13;      // UDP packets per send with UDP GSO; 0 = automatic, 1 = off
+  string udp_zerocopy = 14;          // auto (default) | on | off: send without copying (MSG_ZEROCOPY)
 }
 
 message Stats {

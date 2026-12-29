@@ -119,6 +119,8 @@ func sendUDPStream(ctx context.Context, t *FileTask, addr *net.UDPAddr, key, id 
 		FlowControl:   t.Tuning.UDPFlowControl,
 		WindowPackets: int(t.Tuning.UDPWindowPackets),
 		BatchPackets:  int(t.Tuning.UDPBatchPackets),
+		GSOSegments:   int(t.Tuning.UDPGSOSegments),
+		ZeroCopy:      udpdataplane.ParseZeroCopy(t.Tuning.UDPZeroCopy),
 		// Progress means received, not merely sent.
 		OnConfirmed: func(n int) { stream.Add(int64(n)) },
 	}, source)

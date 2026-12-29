@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"syscall"
 	"time"
 
 	"github.com/jgoldverg/grover/internal/metrics"
@@ -28,6 +30,13 @@ type SendConfig struct {
 	FlowControl   string // "fixed" or "bbr"; see newController
 	WindowPackets int
 	BatchPackets  int
+	// GSOSegments sends up to this many packets per send with UDP GSO (see
+	// gsoWriter). 0 is automatic: as many as fit where the Transport supports
+	// it, off elsewhere. 1 is off. More than 1 where unsupported is an error.
+	GSOSegments int
+	// ZeroCopy is whether batch sends skip the copy into the kernel (see
+	// zeroCopier).
+	ZeroCopy ZeroCopy
 	// FeedbackTimeout fails the stream after this long without an ACK.
 	FeedbackTimeout time.Duration
 	// OnConfirmed reports payload bytes as the receiver acknowledges them.
@@ -51,6 +60,8 @@ type sender struct {
 	batchSize int64        // payload bytes in batch
 	sincePoll int          // packets since the last look for ACKs
 	pacer     pacer
+	gso       int        // packets per GSO send; <= 1 is off
+	zc        zeroCopier // nil when not using zero-copy
 
 	ackBuf       []byte
 	ack          udpwire.StatusPacket
@@ -117,13 +128,23 @@ func Send(ctx context.Context, cfg SendConfig, chunks ChunkSource) (uint64, erro
 		cfg.FeedbackTimeout = defaultFeedbackTimeout
 	}
 	payloadSize := max(cfg.MTU-udpwire.DataHeaderLen-4, 256)
+	gso, err := gsoSegments(cfg)
+	if err != nil {
+		return 0, err
+	}
+	zc, err := zeroCopyFor(cfg, gso)
+	if err != nil {
+		return 0, err
+	}
+	gso, zc = fitZeroCopy(cfg, gso, zc)
 	s := &sender{
+		gso: gso, zc: zc,
 		cfg: cfg, payloadSize: payloadSize, window: newController(cfg, payloadSize), chunks: chunks,
 		ackBuf: make([]byte, udpwire.StatusHeaderLen+udpwire.MaxSackRanges*udpwire.SackBlockLen),
 	}
 	defer cfg.Transport.SetWriteDeadline(time.Time{}) //nolint:errcheck
 	defer s.report(0, 0)
-	err := s.run(ctx)
+	err = s.run(ctx)
 	return s.sent, err
 }
 
@@ -150,6 +171,7 @@ func (s *sender) run(ctx context.Context) error {
 			// full window is handled above, by waiting for one.
 			if s.shouldPoll() {
 				s.sincePoll = 0
+				s.drainZeroCopy()
 				if err := s.readAcks(ctx, poll); err != nil {
 					return err
 				}
@@ -209,6 +231,50 @@ func (s *sender) queueNext() (int, error) {
 	return n, readErr
 }
 
+// gsoSegments picks the packets per send from what was asked for and what the
+// Transport supports (see gsoWriter): one send is at most one UDP
+// datagram's worth, and the kernel takes at most 64 segments.
+func gsoSegments(cfg SendConfig) (int, error) {
+	_, supported := cfg.Transport.(gsoWriter)
+	fit := max(1, min(65507/cfg.MTU, 64))
+	switch {
+	case cfg.GSOSegments == 1:
+		return 1, nil
+	case !supported && cfg.GSOSegments > 1:
+		return 0, errors.New("udp gso is not supported here (it needs Linux)")
+	case !supported:
+		return 1, nil // automatic: off where unsupported
+	case cfg.GSOSegments == 0:
+		return fit, nil
+	default:
+		return min(cfg.GSOSegments, fit), nil
+	}
+}
+
+// write sends a batch: as UDP GSO groups when enabled, else packet by packet.
+// If the kernel turns GSO down, the stream falls back for good.
+func (s *sender) write(ctx context.Context, packets [][]byte) error {
+	if s.gso > 1 {
+		w := s.cfg.Transport.(gsoWriter)
+		err := writeGroups(ctx, s.cfg.Transport, w, gsoGroups(packets, s.cfg.MTU, s.gso), s.cfg.MTU)
+		if s.zc != nil && s.cfg.ZeroCopy == ZeroCopyAuto && errors.Is(err, syscall.EMSGSIZE) {
+			// A zero-copy send needed more pages than the kernel attaches to
+			// one packet; without zero-copy the kernel copies and the limit
+			// does not apply.
+			slog.Warn("udp zero-copy turned off: a send needed too many pages", "stream", s.cfg.StreamID, "error", err)
+			s.zc.DisableZeroCopy()
+			s.zc = nil
+			return s.write(ctx, packets)
+		}
+		if err == nil || !gsoUnsupported(err) {
+			return err
+		}
+		slog.Warn("udp gso unavailable, sending packets one by one", "stream", s.cfg.StreamID, "error", err)
+		s.gso = 1
+	}
+	return writePackets(ctx, s.cfg.Transport, packets)
+}
+
 // shouldPoll looks for ACKs every ackPollEvery packets. Each poll is a
 // syscall that drains every ACK waiting (about two by then, at one per 32
 // packets), so polling more often mostly finds nothing.
@@ -242,7 +308,7 @@ func (s *sender) flush(ctx context.Context) error {
 	for i := range s.batch {
 		s.packets = append(s.packets, s.batch[i].data)
 	}
-	err := writePackets(ctx, s.cfg.Transport, s.packets)
+	err := s.write(ctx, s.packets)
 	clear(s.packets) // the buffers belong to unacked from here
 	if err != nil {
 		return err

@@ -42,6 +42,19 @@ type UDPConnTransport struct {
 	rmsgs, wmsgs   []ipv4.Message
 	raw            syscall.RawConn // for PollPacket
 	deadline       bool            // a read deadline is set
+	sendFlags      int             // MSG_ZEROCOPY when zero-copy is on (Linux)
+	offload                        //nolint:unused // per-OS state for GSO and zero-copy; used on Linux
+}
+
+func (t *UDPConnTransport) rawConn() (syscall.RawConn, error) {
+	if t.raw == nil {
+		raw, err := t.SyscallConn()
+		if err != nil {
+			return nil, err
+		}
+		t.raw = raw
+	}
+	return t.raw, nil
 }
 
 // SetReadDeadline records whether a deadline is set, so PollPacket can clear
@@ -106,14 +119,15 @@ func (t *UDPConnTransport) WriteBatch(packets [][]byte) (int, error) {
 		t.writer = t.batchConn(t.RemoteAddr())
 	}
 	msgs := messages(&t.wmsgs, len(packets))
-	remote := t.RemoteAddr()
 	for i, p := range packets {
-		msgs[i].Buffers[0], msgs[i].Addr, msgs[i].N = p, remote, 0
+		// The socket is connected: no address, so no route lookup per packet.
+		msgs[i].Buffers[0], msgs[i].Addr, msgs[i].N = p, nil, 0
 	}
-	n, err := t.writer.WriteBatch(msgs, 0)
+	n, err := t.writer.WriteBatch(msgs, t.sendFlags)
 	for i := range msgs {
 		msgs[i].Buffers[0] = nil // do not keep packets alive
 	}
+	t.drainOnNoBuffers(err)
 	return n, err
 }
 

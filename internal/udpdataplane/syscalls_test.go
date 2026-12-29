@@ -55,20 +55,27 @@ func TestSenderSyscallsPerPacket(t *testing.T) {
 				ExpectedSize: size, Linger: -1, Collector: new(metrics.Counters)}, discardAt{})
 		}()
 		ct := &countingTransport{UDPConnTransport: NewUDPConnTransport(sendConn)}
+		stats := new(metrics.Counters)
 		start := time.Now()
 		_, err := Send(ctx, SendConfig{Transport: ct, SessionKey: 7, StreamID: 1, MTU: 8972, FlowControl: flow,
-			WindowPackets: 4096, Collector: new(metrics.Counters)}, OneChunk(0, bytes.NewReader(make([]byte, size))))
+			WindowPackets: 4096, GSOSegments: 1, Collector: stats}, OneChunk(0, bytes.NewReader(make([]byte, size))))
 		if err != nil {
 			t.Fatal(err)
 		}
 		<-done
 		cancel()
 		pkts := size / (8972 - 26 - 4)
-		t.Logf("%s: %v, %d packets: %d sendmmsg (%.1f pkts each), %d single sends, %d polls (%d found an ACK), %d blocking reads; syscalls/packet %.2f",
+		// Resends go one by one and depend on how much loopback dropped
+		// (more under -race and load), not on how the sender batches, so
+		// they are counted apart.
+		snap := stats.Snapshot()
+		resent := int(snap.ResentGap + snap.ResentTimeout)
+		perPacket := float64(ct.batches+(ct.singles-resent)+ct.polls+ct.reads) / float64(pkts)
+		t.Logf("%s: %v, %d packets: %d sendmmsg (%.1f pkts each), %d single sends (%d resends), %d polls (%d found an ACK), %d blocking reads; syscalls/packet %.2f without resends",
 			flow, time.Since(start).Round(time.Millisecond), pkts, ct.batches, float64(ct.batchPackets)/float64(max(ct.batches, 1)),
-			ct.singles, ct.polls, ct.pollHits, ct.reads, float64(ct.batches+ct.singles+ct.polls+ct.reads)/float64(pkts))
-		if perPacket := float64(ct.batches+ct.singles+ct.polls+ct.reads) / float64(pkts); perPacket > 0.3 {
-			t.Errorf("%s: %.2f syscalls per packet", flow, perPacket)
+			ct.singles, resent, ct.polls, ct.pollHits, ct.reads, perPacket)
+		if perPacket > 0.3 {
+			t.Errorf("%s: %.2f syscalls per packet, resends aside", flow, perPacket)
 		}
 		_ = sendConn.Close()
 		_ = recvConn.Close()

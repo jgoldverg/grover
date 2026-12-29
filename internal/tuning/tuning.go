@@ -22,6 +22,15 @@ const (
 	MinUDPMTU = 512
 	MaxUDPMTU = udpwire.MaxDatagram
 
+	// UDP GSO: one send is at most one UDP datagram's worth of packets, and
+	// the kernel takes at most 64 segments.
+	MaxUDPGSOBytes    = 65507
+	MaxUDPGSOSegments = 64
+
+	ZeroCopyAuto = "auto"
+	ZeroCopyOn   = "on"
+	ZeroCopyOff  = "off"
+
 	FlowFixed = "fixed"
 	FlowBBR   = "bbr"
 )
@@ -40,6 +49,17 @@ type Tuning struct {
 	UDPSocketRead      uint64 `toml:"udp_socket_read_bytes" json:"udp_socket_read_bytes,omitempty"`
 	UDPSocketWrite     uint64 `toml:"udp_socket_write_bytes" json:"udp_socket_write_bytes,omitempty"`
 	UDPFlowControl     string `toml:"udp_flow_control" json:"udp_flow_control,omitempty"`
+	// UDPGSOSegments is how many packets the sender hands the kernel per send
+	// with UDP_SEGMENT (UDP GSO), which cuts them into datagrams in one pass
+	// through the network stack. 0 is automatic: as many as fit in one send
+	// where the OS supports it (Linux), off elsewhere. 1 is off. A larger
+	// value where it is unsupported is an error.
+	UDPGSOSegments uint32 `toml:"udp_gso_segments" json:"udp_gso_segments,omitempty"`
+	// UDPZeroCopy is whether the sender hands the kernel its buffers to send
+	// instead of having them copied (MSG_ZEROCOPY): "auto" (or empty) is on
+	// where the OS supports it and GSO makes sends large enough to gain,
+	// "on" forces it (an error where unsupported), "off" disables it.
+	UDPZeroCopy string `toml:"udp_zerocopy" json:"udp_zerocopy,omitempty"`
 }
 
 // Defaults are the built-in values used when nothing else is configured.
@@ -78,10 +98,14 @@ func (base Tuning) Merge(override Tuning) Tuning {
 	set32(&out.UDPMTU, override.UDPMTU)
 	set32(&out.UDPWindowPackets, override.UDPWindowPackets)
 	set32(&out.UDPBatchPackets, override.UDPBatchPackets)
+	set32(&out.UDPGSOSegments, override.UDPGSOSegments)
 	set32(&out.UDPAckEveryPackets, override.UDPAckEveryPackets)
 	set32(&out.UDPAckEveryMs, override.UDPAckEveryMs)
 	set64(&out.UDPSocketRead, override.UDPSocketRead)
 	set64(&out.UDPSocketWrite, override.UDPSocketWrite)
+	if s := strings.ToLower(strings.TrimSpace(override.UDPZeroCopy)); s != "" {
+		out.UDPZeroCopy = s
+	}
 	if s := strings.ToLower(strings.TrimSpace(override.UDPFlowControl)); s != "" {
 		out.UDPFlowControl = s
 	}
@@ -98,11 +122,23 @@ func (t Tuning) Validate() error {
 	if t.UDPMTU != 0 && (t.UDPMTU < MinUDPMTU || t.UDPMTU > MaxUDPMTU) {
 		errs = append(errs, fmt.Errorf("udp mtu must be between %d and %d, got %d", MinUDPMTU, MaxUDPMTU, t.UDPMTU))
 	}
+	if t.UDPGSOSegments > MaxUDPGSOSegments {
+		errs = append(errs, fmt.Errorf("udp gso segments must be at most %d, got %d", MaxUDPGSOSegments, t.UDPGSOSegments))
+	}
+	if t.UDPGSOSegments > 1 && t.UDPMTU != 0 && t.UDPGSOSegments*t.UDPMTU > MaxUDPGSOBytes {
+		errs = append(errs, fmt.Errorf("udp gso segments × mtu must be at most %d bytes (one UDP datagram), got %d × %d",
+			MaxUDPGSOBytes, t.UDPGSOSegments, t.UDPMTU))
+	}
 	if t.Concurrency > 1024 {
 		errs = append(errs, fmt.Errorf("concurrency must be <= 1024, got %d", t.Concurrency))
 	}
 	if t.Parallelism > 1024 {
 		errs = append(errs, fmt.Errorf("parallelism must be <= 1024, got %d", t.Parallelism))
+	}
+	switch strings.ToLower(strings.TrimSpace(t.UDPZeroCopy)) {
+	case "", ZeroCopyAuto, ZeroCopyOn, ZeroCopyOff:
+	default:
+		errs = append(errs, fmt.Errorf("udp zerocopy must be auto, on, or off, got %q", t.UDPZeroCopy))
 	}
 	switch strings.ToLower(strings.TrimSpace(t.UDPFlowControl)) {
 	case "", FlowFixed, FlowBBR:
@@ -129,6 +165,8 @@ func FromPB(p *pb.Tuning) Tuning {
 		UDPMTU:             p.GetUdpMtu(),
 		UDPWindowPackets:   p.GetUdpWindowPackets(),
 		UDPBatchPackets:    p.GetUdpBatchPackets(),
+		UDPGSOSegments:     p.GetUdpGsoSegments(),
+		UDPZeroCopy:        p.GetUdpZerocopy(),
 		UDPAckEveryPackets: p.GetUdpAckEveryPackets(),
 		UDPAckEveryMs:      p.GetUdpAckEveryMs(),
 		UDPSocketRead:      p.GetUdpSocketReadBytes(),
@@ -146,6 +184,8 @@ func (t Tuning) PB() *pb.Tuning {
 		UdpMtu:              t.UDPMTU,
 		UdpWindowPackets:    t.UDPWindowPackets,
 		UdpBatchPackets:     t.UDPBatchPackets,
+		UdpGsoSegments:      t.UDPGSOSegments,
+		UdpZerocopy:         t.UDPZeroCopy,
 		UdpAckEveryPackets:  t.UDPAckEveryPackets,
 		UdpAckEveryMs:       t.UDPAckEveryMs,
 		UdpSocketReadBytes:  t.UDPSocketRead,

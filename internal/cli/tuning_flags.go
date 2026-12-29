@@ -10,9 +10,9 @@ import (
 type tuningFlags struct {
 	concurrency, parallelism       uint32
 	chunk, socketRead, socketWrite string
-	mtu, window, batch             uint32
+	mtu, window, batch, gso        uint32
 	ackPackets, ackMs              uint32
-	flow                           string
+	flow, zerocopy                 string
 }
 
 func (f *tuningFlags) register(fs *pflag.FlagSet) {
@@ -27,14 +27,16 @@ func (f *tuningFlags) register(fs *pflag.FlagSet) {
 	fs.StringVar(&f.socketRead, "udp-socket-read", "", "UDP sender socket receive buffer, e.g. 8MiB")
 	fs.StringVar(&f.socketWrite, "udp-socket-write", "", "UDP sender socket send buffer, e.g. 8MiB")
 	fs.StringVar(&f.flow, "udp-flow", "", "UDP flow control: fixed|bbr")
+	fs.StringVar(&f.zerocopy, "udp-zerocopy", "", "UDP sends without copying (MSG_ZEROCOPY): auto (default; on where supported, with GSO), on, off")
+	fs.Uint32Var(&f.gso, "udp-gso", 0, "UDP packets per send, cut into datagrams by the kernel (UDP GSO); default automatic (on where supported, Linux), 1 = off")
 }
 
 // tuning builds a partial Tuning (zero = unset) and validates it.
 func (f *tuningFlags) tuning() (tuning.Tuning, error) {
 	t := tuning.Tuning{
 		Concurrency: f.concurrency, Parallelism: f.parallelism,
-		UDPMTU: f.mtu, UDPWindowPackets: f.window, UDPBatchPackets: f.batch,
-		UDPAckEveryPackets: f.ackPackets, UDPAckEveryMs: f.ackMs, UDPFlowControl: f.flow,
+		UDPMTU: f.mtu, UDPWindowPackets: f.window, UDPBatchPackets: f.batch, UDPGSOSegments: f.gso,
+		UDPAckEveryPackets: f.ackPackets, UDPAckEveryMs: f.ackMs, UDPFlowControl: f.flow, UDPZeroCopy: f.zerocopy,
 	}
 	var err error
 	for _, s := range []struct {

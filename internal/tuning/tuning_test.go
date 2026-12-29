@@ -28,10 +28,16 @@ func TestValidate(t *testing.T) {
 		"small chunk": {ChunkSizeBytes: 10},
 		"big mtu":     {UDPMTU: 70000},
 		"flow":        {UDPFlowControl: "cubic"},
+		"gso count":   {UDPGSOSegments: 65},
+		"gso bytes":   {UDPGSOSegments: 8, UDPMTU: 8972}, // 71,776 > one UDP datagram
+		"zerocopy":    {UDPZeroCopy: "maybe"},
 	} {
 		if err := bad.Validate(); err == nil {
 			t.Errorf("%s: expected error", name)
 		}
+	}
+	if err := (Tuning{UDPGSOSegments: 7, UDPMTU: 8972}).Validate(); err != nil {
+		t.Errorf("7 jumbo packets fit one GSO send: %v", err)
 	}
 }
 

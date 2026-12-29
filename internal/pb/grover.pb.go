@@ -389,7 +389,9 @@ type Tuning struct {
 	UdpAckEveryMs       uint32                 `protobuf:"varint,8,opt,name=udp_ack_every_ms,json=udpAckEveryMs,proto3" json:"udp_ack_every_ms,omitempty"`
 	UdpSocketReadBytes  uint64                 `protobuf:"varint,9,opt,name=udp_socket_read_bytes,json=udpSocketReadBytes,proto3" json:"udp_socket_read_bytes,omitempty"`
 	UdpSocketWriteBytes uint64                 `protobuf:"varint,10,opt,name=udp_socket_write_bytes,json=udpSocketWriteBytes,proto3" json:"udp_socket_write_bytes,omitempty"`
-	UdpFlowControl      string                 `protobuf:"bytes,12,opt,name=udp_flow_control,json=udpFlowControl,proto3" json:"udp_flow_control,omitempty"` // fixed | bbr
+	UdpFlowControl      string                 `protobuf:"bytes,12,opt,name=udp_flow_control,json=udpFlowControl,proto3" json:"udp_flow_control,omitempty"`  // fixed | bbr
+	UdpGsoSegments      uint32                 `protobuf:"varint,13,opt,name=udp_gso_segments,json=udpGsoSegments,proto3" json:"udp_gso_segments,omitempty"` // UDP packets per send with UDP GSO; 0 = automatic, 1 = off
+	UdpZerocopy         string                 `protobuf:"bytes,14,opt,name=udp_zerocopy,json=udpZerocopy,proto3" json:"udp_zerocopy,omitempty"`             // auto (default) | on | off: send without copying (MSG_ZEROCOPY)
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -497,6 +499,20 @@ func (x *Tuning) GetUdpSocketWriteBytes() uint64 {
 func (x *Tuning) GetUdpFlowControl() string {
 	if x != nil {
 		return x.UdpFlowControl
+	}
+	return ""
+}
+
+func (x *Tuning) GetUdpGsoSegments() uint32 {
+	if x != nil {
+		return x.UdpGsoSegments
+	}
+	return 0
+}
+
+func (x *Tuning) GetUdpZerocopy() string {
+	if x != nil {
+		return x.UdpZerocopy
 	}
 	return ""
 }
@@ -3812,7 +3828,7 @@ const file_grover_proto_rawDesc = "" +
 	"\x05Empty\"6\n" +
 	"\fDataEndpoint\x12\x12\n" +
 	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
-	"\x04port\x18\x02 \x01(\rR\x04port\"\xd7\x03\n" +
+	"\x04port\x18\x02 \x01(\rR\x04port\"\xa4\x04\n" +
 	"\x06Tuning\x12 \n" +
 	"\vconcurrency\x18\x01 \x01(\rR\vconcurrency\x12 \n" +
 	"\vparallelism\x18\x02 \x01(\rR\vparallelism\x12(\n" +
@@ -3825,7 +3841,9 @@ const file_grover_proto_rawDesc = "" +
 	"\x15udp_socket_read_bytes\x18\t \x01(\x04R\x12udpSocketReadBytes\x123\n" +
 	"\x16udp_socket_write_bytes\x18\n" +
 	" \x01(\x04R\x13udpSocketWriteBytes\x12(\n" +
-	"\x10udp_flow_control\x18\f \x01(\tR\x0eudpFlowControl\"\xc1\x01\n" +
+	"\x10udp_flow_control\x18\f \x01(\tR\x0eudpFlowControl\x12(\n" +
+	"\x10udp_gso_segments\x18\r \x01(\rR\x0eudpGsoSegments\x12!\n" +
+	"\fudp_zerocopy\x18\x0e \x01(\tR\vudpZerocopy\"\xc1\x01\n" +
 	"\x05Stats\x12\x19\n" +
 	"\bbytes_in\x18\x01 \x01(\x04R\abytesIn\x12\x1b\n" +
 	"\tbytes_out\x18\x02 \x01(\x04R\bbytesOut\x12\x18\n" +

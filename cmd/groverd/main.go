@@ -71,6 +71,8 @@ func run(args []string) error {
 	fs.StringVar(&t.UDPFlowControl, "udp-flow-control", t.UDPFlowControl, "default UDP flow control: fixed|bbr")
 	fs.Uint32Var(&t.UDPWindowPackets, "udp-window-packets", t.UDPWindowPackets, "default UDP in-flight packets per stream")
 	fs.Uint32Var(&t.UDPBatchPackets, "udp-batch-packets", t.UDPBatchPackets, "UDP packets per sendmmsg/recvmmsg")
+	fs.StringVar(&t.UDPZeroCopy, "udp-zerocopy", t.UDPZeroCopy, "default UDP sends without copying: auto (on where supported, with GSO), on, off")
+	fs.Uint32Var(&t.UDPGSOSegments, "udp-gso-segments", t.UDPGSOSegments, "default UDP packets per send with UDP GSO (0 = automatic: on where supported; 1 = off)")
 	fs.Uint32Var(&t.UDPAckEveryPackets, "udp-ack-every-packets", t.UDPAckEveryPackets, "default UDP ACK every N packets")
 	fs.Uint32Var(&t.UDPAckEveryMs, "udp-ack-every-ms", t.UDPAckEveryMs, "default UDP ACK interval in ms")
 	fs.Uint64Var(&t.UDPSocketRead, "udp-read-buffer", t.UDPSocketRead, "UDP socket receive buffer bytes")
