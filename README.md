@@ -130,6 +130,8 @@ node's default" (from groverd's config or flags).
 | `--udp-ack-packets`, `--udp-ack-ms` | receiver ACK cadence |
 | `--udp-socket-read`, `--udp-socket-write` | sender socket buffers |
 | `--udp-flow` | `fixed` or `bbr` |
+| `--udp-gso` | packets per send, cut into datagrams by the kernel (UDP GSO); default automatic: as many as fit in 64 KB on Linux, off elsewhere; `1` = off |
+| `--udp-zerocopy` | send without copying (`MSG_ZEROCOPY`): `auto` (default; on Linux when GSO is on), `on`, `off` |
 
 ### Schedules (GreenTransferScheduler)
 
