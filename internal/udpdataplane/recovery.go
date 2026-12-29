@@ -3,8 +3,6 @@ package udpdataplane
 import (
 	"context"
 	"time"
-
-	"github.com/jgoldverg/grover/internal/udpwire"
 )
 
 const (
@@ -14,16 +12,19 @@ const (
 
 // missing returns the packets the last ACK shows to be lost: not received,
 // while something later was. Packets after the last range may still be on
-// their way.
+// their way. ack has already removed everything the ACK covers, so the
+// packets below its highest range are exactly the holes, at the front.
 func (s *sender) missing() []int {
+	var highest uint32
+	for _, r := range s.ack.Sacks {
+		highest = max(highest, r.End)
+	}
 	var out []int
 	for i, p := range s.unacked.packets {
-		if len(out) == maxResendPerAck {
+		if len(out) == maxResendPerAck || p.seq >= highest {
 			break
 		}
-		if isHole(s.ack.Sacks, p.seq) {
-			out = append(out, i)
-		}
+		out = append(out, i)
 	}
 	return out
 }
@@ -51,21 +52,14 @@ func (s *sender) resend(ctx context.Context, indices []int, timeout bool) error 
 		if err := writePackets(ctx, s.cfg.Transport, [][]byte{p.data}); err != nil {
 			return err
 		}
+		if p.lostMarked && !p.resent {
+			s.unacked.lost -= int64(p.payload)
+		}
 		p.sentAt, p.resent = time.Now(), true
+		s.stamp(p)
 		s.cfg.Collector.ObserveSend(p.payload, true)
 		s.cfg.Collector.ObservePacketSend()
 		s.cfg.Collector.ObserveResend(timeout)
 	}
 	return nil
-}
-
-func isHole(sacks []udpwire.SackRange, seq uint32) bool {
-	higher := false
-	for _, r := range sacks {
-		if r.Start <= seq && seq <= r.End {
-			return false
-		}
-		higher = higher || r.End > seq
-	}
-	return higher
 }

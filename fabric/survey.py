@@ -22,6 +22,13 @@ MIN_SCHEDULE_DELAY_HOURS = 1.05
 DEFAULT_SLICE_NAME = "grover-l2sts-triangle"
 GROVERD_PORT = grover_deploy.CONTROL_PORT
 SSH_CONFIG_DIR = ROOT / "fabric"
+STATE_DIR = ROOT / "experiments" / "fabric"
+
+
+def state_path_for(slice_name):
+    """Where the script keeps a slice's reservation state; it is created on
+    first use."""
+    return STATE_DIR / slice_name / "reservation.json"
 
 def now():
     return datetime.now(timezone.utc)
@@ -76,14 +83,44 @@ def load_manager(config):
                            ("fabric_rc", "token_location", "project_id", "bastion_username")})
 
 
+# FABRIC creates VMs only in fixed sizes (fim/slivers/data/instance_sizes.json)
+# and rounds a request up to the next one, so a request must already be a size
+# the worker can hold. A worker with more cores than MAX_VM_CORES cannot be
+# taken whole by one VM.
+MAX_VM_CORES = 64
+VM_RAM_SIZES_GB = (2, 4, 8, 16, 32, 64, 128, 256)
+VM_DISK_SIZES_GB = (10, 100, 500, 1000)
+MAX_VM_RAM_GB = VM_RAM_SIZES_GB[-1]
+
+
+def flavor_ram(gb):
+    """The largest VM RAM size not above gb, or 0."""
+    return max((size for size in VM_RAM_SIZES_GB if size <= gb), default=0)
+
+
+def host_is_empty(record):
+    """Nothing is allocated on the worker. Unknown counts as not empty."""
+    for resource in ("cores", "ram"):
+        allocated = record.get(f"{resource}_allocated")
+        if allocated is None and f"{resource}_capacity" in record:
+            allocated = float(record[f"{resource}_capacity"]) - float(record[f"{resource}_available"])
+        if allocated is None or float(allocated) != 0:
+            return False
+    return True
+
+
 def eligible_workers(records, profile):
+    """Workers that can hold one node. With vm.whole_host, only empty workers
+    whose every core one VM can take, so no one else's VM fits beside it."""
     vm = profile["vm"]
+    whole_host = vm.get("whole_host", False)
     if vm["nic_model"] != "NIC_Basic":
         raise ValueError("The triangle requires shared NIC_Basic interfaces.")
-    if not (0 < vm["min_cores"] <= vm["cores"] <= 64
-            and 0 < vm["min_ram_gb"] <= vm["ram_gb"] <= 206
-            and vm["disk_gb"] >= 40):
-        raise ValueError("Invalid VM limits; require at least 40 GB disk.")
+    if not (0 < vm["min_cores"] <= vm["cores"] <= MAX_VM_CORES
+            and 0 < vm["min_ram_gb"] <= vm["ram_gb"] <= MAX_VM_RAM_GB
+            and vm["disk_gb"] in VM_DISK_SIZES_GB and vm["disk_gb"] >= 100):
+        raise ValueError(f"Invalid VM limits: at most {MAX_VM_CORES} cores and {MAX_VM_RAM_GB} GB RAM; "
+                         f"disk one of {VM_DISK_SIZES_GB[1:]} GB.")
     candidates = []
     for record in records:
         free = {field: float(record[field]) for field in
@@ -92,15 +129,23 @@ def eligible_workers(records, profile):
             continue
         if record["name"] in profile.get("avoid_hosts", ()):
             continue
+        if whole_host and not (host_is_empty(record) and free["cores_available"] <= MAX_VM_CORES):
+            continue
         if (str(record["state"]).lower() == "active"
                 and free["cores_available"] >= vm["min_cores"]
                 and free["ram_available"] >= vm["min_ram_gb"]
                 and free["disk_available"] >= vm["disk_gb"]
                 and free["nic_basic_available"] >= 2):
+            cores, ram = vm["cores"], vm["ram_gb"]
+            if whole_host:
+                cores, ram = MAX_VM_CORES, MAX_VM_RAM_GB
+            requested_ram = flavor_ram(min(ram, free["ram_available"]))
+            if requested_ram < vm["min_ram_gb"]:
+                continue
             candidates.append(dict(record,
                 site=record["name"].split("-")[0].upper(),
-                requested_cores=min(vm["cores"], int(free["cores_available"])),
-                requested_ram_gb=min(vm["ram_gb"], int(free["ram_available"])),
+                requested_cores=min(cores, int(free["cores_available"])) // 2 * 2,
+                requested_ram_gb=requested_ram,
                 requested_disk_gb=vm["disk_gb"]))
     return sorted(candidates, key=lambda worker: (
         -worker["requested_cores"], -worker["requested_ram_gb"], worker["name"]))
@@ -122,8 +167,14 @@ def select_workers(records, profile):
             matches = [worker for worker in candidates if worker["site"] == site
                        and site not in {chosen["site"] for chosen in workers.values()}]
             if matches:
-                workers[name] = matches[0]
+                workers[name] = dict(matches[0])
                 break
+    # Every node gets the same size: the largest all chosen workers can fit.
+    if workers:
+        cores = min(worker["requested_cores"] for worker in workers.values())
+        ram = min(worker["requested_ram_gb"] for worker in workers.values())
+        for worker in workers.values():
+            worker["requested_cores"], worker["requested_ram_gb"] = cores, ram
     return workers
 
 
@@ -387,16 +438,26 @@ class SliceFailed(RuntimeError):
         self.hosts = hosts
 
 
-def discard(manager, state_path):
+def discard(manager, state_path, wait=30, timeout=timedelta(minutes=30)):
     """Delete the recorded slice and set its state file aside, so the next
-    watch reserves from scratch instead of resuming it."""
+    watch reserves from scratch instead of resuming it. FABRIC refuses to
+    delete a slice while its other VMs are still being created, so this
+    retries every `wait` seconds until it is accepted or `timeout` passes."""
     state = json.loads(state_path.read_text())
-    if state.get("slice_id"):
+    give_up = now() + timeout
+    while state.get("slice_id"):
         try:
             manager.get_slice(slice_id=state["slice_id"]).delete()
+            break
         except Exception as error:
-            if "not found" not in str(error).lower():
+            message = str(error).lower()
+            if "not found" in message:
+                break
+            if "not yet stable" not in message or now() >= give_up:
                 raise
+            print(f"[{now():%H:%M:%S}] FABRIC is still creating the other VMs and won't delete "
+                  f"the slice yet; retrying in {wait}s", flush=True)
+            time.sleep(wait)
     # A new slice may not reuse the name until FABRIC shows this one closing.
     for _ in range(30):
         if not any(existing.get_name() == state.get("slice_name") for existing in manager.get_slices()):
@@ -406,6 +467,29 @@ def discard(manager, state_path):
     state_path.replace(kept)
     print(f"Deleted slice {state.get('slice_name')} ({state.get('slice_id')}); state kept in {kept}",
           flush=True)
+
+
+def set_aside_if_gone(manager, state_path):
+    """If the recorded slice has ended (expired, deleted, or dead), keep its
+    state under another name so watch reserves a new one. Returns whether it
+    did."""
+    if not state_path.exists():
+        return False
+    state = json.loads(state_path.read_text())
+    if not state.get("slice_id"):
+        return False  # submission uncertain; configure says so
+    try:
+        gone = manager.get_slice(slice_id=state["slice_id"]).is_dead_or_closing()
+    except Exception as error:
+        if "not found" not in str(error).lower():
+            raise
+        gone = True
+    if not gone:
+        return False
+    kept = state_path.with_name(f"{state_path.stem}.ended-{now():%Y%m%dT%H%M%S}.json")
+    state_path.replace(kept)
+    print(f"Slice {state.get('slice_name')} has ended; its state is kept in {kept}.", flush=True)
+    return True
 
 
 def failure_report(survey):
@@ -421,13 +505,24 @@ def failure_report(survey):
     return "\n".join(lines) or "  FABRIC gave no reason."
 
 
+def failed_hosts(survey, failed):
+    """Hosts to avoid next time: those of failed VMs, and of any VM FABRIC
+    reported an error for (e.g. Insufficient Resources on a closing slice)."""
+    hosts = [node.get_host() for node in failed]
+    for error in survey.get_error_messages():
+        sliver = error["sliver"]
+        if hasattr(sliver, "get_host") and error["notice"].strip():
+            hosts.append(sliver.get_host())
+    return list(dict.fromkeys(host for host in hosts if host))
+
+
 def configure(manager, state_path, interval):
     state = json.loads(state_path.read_text())
     if not state.get("slice_id"):
         raise RuntimeError("Submission outcome uncertain; reconcile in FABRIC portal before retrying.")
     validate_profile(state["profile"])
     survey = manager.get_slice(slice_id=state["slice_id"])
-    while now() < datetime.fromisoformat(state["requested_end"]):
+    while True:
         survey.update()
         failed = [node for node in survey.get_nodes() if node.get_reservation_state() == "Failed"]
         if failed or survey.is_dead_or_closing() or survey.get_state() == "StableError":
@@ -435,15 +530,13 @@ def configure(manager, state_path, interval):
                               + "".join(f"; {node.get_name()} failed on {node.get_host()}"
                                         for node in failed)
                               + "\n" + failure_report(survey),
-                              [node.get_host() for node in failed if node.get_host()])
+                              failed_hosts(survey, failed))
         if survey.isReady():
             break
         print(f"[{now():%H:%M:%S}]", waiting_message(survey.get_state(),
               datetime.fromisoformat(state["requested_start"]), now(), node_states(survey)),
               flush=True)
         time.sleep(interval)
-    else:
-        raise RuntimeError("Reservation expired; no replacement submitted.")
     print("VMs are up. Waiting for SSH on every node", flush=True)
     survey.wait_ssh(timeout=300, progress=False)
     if not state.get("post_boot_configured"):
@@ -492,11 +585,9 @@ def configure(manager, state_path, interval):
     return ssh_config
 
 
-def existing_ssh_config(slice_name, state_path):
+def existing_ssh_config(slice_name):
     """The config written by ssh/setup; using it needs no FABRIC token."""
-    if not slice_name and state_path.exists():
-        slice_name = json.loads(state_path.read_text()).get("slice_name")
-    config = SSH_CONFIG_DIR / f"{slice_name or DEFAULT_SLICE_NAME}.ssh"
+    config = SSH_CONFIG_DIR / f"{slice_name}.ssh"
     if not config.exists():
         raise SystemExit(f"{config} not found; run `survey.py ssh --slice-name NAME` first.")
     return config
@@ -520,8 +611,9 @@ def main():
     parser.add_argument("--config", type=Path, default=Path(os.environ.get(
         "GROVER_FABRIC_CONFIG", str(ROOT / "fabric/fabric.local.json"))))
     parser.add_argument("--profile", type=Path, default=ROOT / "fabric/triangle.json")
-    parser.add_argument("--state", type=Path)
-    parser.add_argument("--slice-name")
+    parser.add_argument("--slice-name", default=DEFAULT_SLICE_NAME,
+                        help="the slice to reserve or use; the script keeps its state in "
+                             "experiments/fabric/<name>/")
     parser.add_argument("--no-deploy", action="store_true",
                         help="watch/setup: stop after the network is verified")
     parser.add_argument("--now", action="store_true",
@@ -538,21 +630,16 @@ def main():
     args = parser.parse_args()
     if args.interval < 30 or not math.isfinite(args.timeout_hours) or args.timeout_hours <= 0:
         parser.error("Use interval >=30 and a positive finite timeout-hours.")
-    state_path = args.state or ROOT / "experiments/fabric_triangle/reservation.json"
+    state_path = state_path_for(args.slice_name)
     if args.action == "ssh":
-        # An explicit --slice-name wins; otherwise use the recorded slice.
-        slice_id = None
-        if not args.slice_name and state_path.exists():
-            slice_id = json.loads(state_path.read_text()).get("slice_id")
         try:
-            return print_ssh(load_manager(args.config), slice_id,
-                             args.slice_name or DEFAULT_SLICE_NAME)
+            return print_ssh(load_manager(args.config), None, args.slice_name)
         except Exception as error:
             if "Token" in str(error):
                 parser.exit(1, f"FABRIC token rejected; download a new one to the token_location in {args.config}.\n{error}\n")
             raise
     if args.action in ("deploy", "connect"):
-        bring_up(existing_ssh_config(args.slice_name, state_path), args.action == "deploy")
+        bring_up(existing_ssh_config(args.slice_name), args.action == "deploy")
         return 0
     profile = json.loads(args.profile.read_text())
     if args.now:
@@ -574,13 +661,16 @@ def main():
                 parser.error(f"No reservation state at {state_path}.")
             discard(manager, state_path)
             return 0
+        if args.action == "watch":
+            set_aside_if_gone(manager, state_path)
+        elif args.action == "setup" and set_aside_if_gone(manager, state_path):
+            parser.error(f"{args.slice_name} has ended; run watch to reserve a new one.")
         retries = args.retries
         while True:
             if not state_path.exists():
                 if args.action == "setup":
                     parser.error("No reservation state; run watch first.")
-                watch_capacity(manager, profile, state_path,
-                               args.slice_name or DEFAULT_SLICE_NAME,
+                watch_capacity(manager, profile, state_path, args.slice_name,
                                args.interval, args.timeout_hours)
             try:
                 ssh_config = configure(manager, state_path, args.interval)

@@ -28,12 +28,15 @@ type Allocator struct {
 	inUse map[int]struct{}
 }
 
-// Lease is one bound socket. Exactly one of TCP or UDP is set.
+// Lease is one bound port. Exactly one of TCP or UDP is set.
 type Lease struct {
 	AdvertiseHost string
 	Port          int
 	TCP           *net.TCPListener
 	UDP           *net.UDPConn
+	// Readers are the UDP sockets sharing Port (UDP is Readers[0]); see
+	// AllocateUDPShared.
+	Readers []*net.UDPConn
 
 	alloc *Allocator
 	once  sync.Once
@@ -70,7 +73,26 @@ func (a *Allocator) AllocateUDP() (*Lease, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Lease{UDP: conn, Port: conn.LocalAddr().(*net.UDPAddr).Port}, nil
+		return &Lease{UDP: conn, Readers: []*net.UDPConn{conn}, Port: conn.LocalAddr().(*net.UDPAddr).Port}, nil
+	})
+}
+
+// AllocateUDPShared binds up to n UDP sockets to one port with SO_REUSEPORT,
+// so the kernel spreads incoming flows across them and each can have its own
+// reader. It binds one socket where that is not safe or useful: off Linux
+// (no flow spreading), and without a port range, because an OS-chosen port
+// may already belong to another reuse-port group of the same user, which
+// would then share its packets.
+func (a *Allocator) AllocateUDPShared(n int) (*Lease, error) {
+	if n <= 1 || !reusePortSpreads || a.opts.MinPort == 0 {
+		return a.AllocateUDP()
+	}
+	return a.allocate("udp", func(port int) (*Lease, error) {
+		conns, err := listenReusePort(net.JoinHostPort(a.opts.BindHost, strconv.Itoa(port)), n)
+		if err != nil {
+			return nil, err
+		}
+		return &Lease{UDP: conns[0], Readers: conns, Port: port}, nil
 	})
 }
 
@@ -161,7 +183,12 @@ func (l *Lease) Close() error {
 		if l.TCP != nil {
 			err = l.TCP.Close()
 		}
-		if l.UDP != nil {
+		for _, c := range l.Readers {
+			if cerr := c.Close(); cerr != nil && err == nil {
+				err = cerr
+			}
+		}
+		if l.UDP != nil && len(l.Readers) == 0 {
 			err = l.UDP.Close()
 		}
 		if a := l.alloc; a != nil && a.opts.MinPort != 0 {

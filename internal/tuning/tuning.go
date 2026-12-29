@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jgoldverg/grover/internal/pb"
+	"github.com/jgoldverg/grover/internal/udpwire"
 )
 
 const (
@@ -19,7 +20,7 @@ const (
 	MaxChunkSize = 1 << 30
 	// UDP payload limits for one datagram.
 	MinUDPMTU = 512
-	MaxUDPMTU = 65507
+	MaxUDPMTU = udpwire.MaxDatagram
 
 	FlowFixed = "fixed"
 	FlowBBR   = "bbr"
@@ -38,7 +39,6 @@ type Tuning struct {
 	UDPAckEveryMs      uint32 `toml:"udp_ack_every_ms" json:"udp_ack_every_ms,omitempty"`
 	UDPSocketRead      uint64 `toml:"udp_socket_read_bytes" json:"udp_socket_read_bytes,omitempty"`
 	UDPSocketWrite     uint64 `toml:"udp_socket_write_bytes" json:"udp_socket_write_bytes,omitempty"`
-	UDPWriteFlushBytes uint64 `toml:"udp_write_flush_bytes" json:"udp_write_flush_bytes,omitempty"`
 	UDPFlowControl     string `toml:"udp_flow_control" json:"udp_flow_control,omitempty"`
 }
 
@@ -55,7 +55,6 @@ func Defaults() Tuning {
 		UDPAckEveryMs:      5,
 		UDPSocketRead:      8 << 20,
 		UDPSocketWrite:     8 << 20,
-		UDPWriteFlushBytes: 1 << 20,
 		UDPFlowControl:     FlowFixed,
 	}
 }
@@ -83,7 +82,6 @@ func (base Tuning) Merge(override Tuning) Tuning {
 	set32(&out.UDPAckEveryMs, override.UDPAckEveryMs)
 	set64(&out.UDPSocketRead, override.UDPSocketRead)
 	set64(&out.UDPSocketWrite, override.UDPSocketWrite)
-	set64(&out.UDPWriteFlushBytes, override.UDPWriteFlushBytes)
 	if s := strings.ToLower(strings.TrimSpace(override.UDPFlowControl)); s != "" {
 		out.UDPFlowControl = s
 	}
@@ -135,7 +133,6 @@ func FromPB(p *pb.Tuning) Tuning {
 		UDPAckEveryMs:      p.GetUdpAckEveryMs(),
 		UDPSocketRead:      p.GetUdpSocketReadBytes(),
 		UDPSocketWrite:     p.GetUdpSocketWriteBytes(),
-		UDPWriteFlushBytes: p.GetUdpWriteFlushBytes(),
 		UDPFlowControl:     p.GetUdpFlowControl(),
 	}
 }
@@ -153,7 +150,6 @@ func (t Tuning) PB() *pb.Tuning {
 		UdpAckEveryMs:       t.UDPAckEveryMs,
 		UdpSocketReadBytes:  t.UDPSocketRead,
 		UdpSocketWriteBytes: t.UDPSocketWrite,
-		UdpWriteFlushBytes:  t.UDPWriteFlushBytes,
 		UdpFlowControl:      t.UDPFlowControl,
 	}
 }

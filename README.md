@@ -73,7 +73,15 @@ grover transfer /data/a /data/b/                        # local copy on the defa
 A source file lands at `<dest>/<name>`. A source directory's contents land under
 `<dest>/`. Locations are `/abs/path` (default node), `node:/abs/path`,
 `host:port:/abs/path`, or `[ipv6]:port:/abs/path`. A source can also be
-`synthetic://<bytes>/<name>`, which generates zeros without disk reads.
+`synthetic://<bytes>/<name>`, which generates zeros without disk reads, and a
+destination can be `node:discard://`, which receives everything and stores
+nothing (like `/dev/null`). Together they measure the network and protocol
+alone, comparable to iperf3:
+
+```sh
+grover transfer --route direct --protocol udp -P 16 \
+  grover-a:synthetic://10737418240/10g.bin grover-b:discard://
+```
 
 ### Routes
 
@@ -120,7 +128,6 @@ node's default" (from groverd's config or flags).
 | `--udp-window` | max in-flight packets per stream |
 | `--udp-batch` | packets per `sendmmsg`/`recvmmsg` (Linux) |
 | `--udp-ack-packets`, `--udp-ack-ms` | receiver ACK cadence |
-| `--udp-write-flush` | receiver write coalescing |
 | `--udp-socket-read`, `--udp-socket-write` | sender socket buffers |
 | `--udp-flow` | `fixed` or `bbr` |
 
@@ -180,8 +187,11 @@ If two nodes share no subnet (typical across the internet), set
 `data_advertise_host` on the listening node to an address the other can dial.
 With `data_bind_host = "0.0.0.0"` only IPv4 addresses are considered.
 
-`control_host = "127.0.0.1"` makes the control API reachable only locally, e.g.
-through an SSH tunnel. Use it whenever `insecure_control` is on.
+`control_host = "127.0.0.1"` makes the control API reachable only locally. Use
+it whenever `insecure_control` is on, and give the CLI profile `--ssh-user` (plus
+`--ssh-key`, and `--ssh-jump`/`--ssh-jump-key` for a bastion): each connection
+then runs `ssh -W 127.0.0.1:<port>` to the `--server` host, so nothing needs to
+stay open between commands.
 
 For FABRIC, `fabric/survey.py` reserves, configures, and deploys everything; see
 [fabric/README.md](fabric/README.md).

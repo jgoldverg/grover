@@ -6,8 +6,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jgoldverg/grover/internal/metrics"
@@ -24,7 +27,8 @@ const (
 // udpExecutor sends one file as a UDP session:
 //
 //  1. START (resent until READY) on a control socket,
-//  2. each stream sends its byte range from its own socket via udpdataplane,
+//  2. each stream sends chunks of the file, taken from a list the streams
+//     share, from its own socket via udpdataplane,
 //  3. START is resent until the receiver answers DONE (file synced).
 //
 // The receiver answers a repeated START for a finished session with DONE
@@ -42,15 +46,20 @@ func (udpExecutor) TransferFile(ctx context.Context, t *FileTask) error {
 	}
 	defer ctrl.Close()
 
-	ranges := splitRanges(int64(t.Plan.Size), int(t.Tuning.Parallelism))
-	ids := make([]uint32, len(ranges))
+	chunks, err := newChunkList(t.Plan, int(t.Tuning.Parallelism))
+	if err != nil {
+		return err
+	}
+	defer chunks.Close()
+	// No more streams than chunks, and one even for an empty file.
+	ids := make([]uint32, max(1, min(int(t.Tuning.Parallelism), chunks.count())))
 	for i := range ids {
 		ids[i] = uint32(i + 1)
 	}
 	key := randomSessionKey()
 	start, err := wire.UDPStartPacket{
 		SessionKey: key, Token: t.Target.token, FileSize: t.Plan.Size, StreamIDs: ids,
-		AckEveryPackets: t.Tuning.UDPAckEveryPackets, AckEveryMs: t.Tuning.UDPAckEveryMs, WriteFlushBytes: t.Tuning.UDPWriteFlushBytes,
+		AckEveryPackets: t.Tuning.UDPAckEveryPackets, AckEveryMs: t.Tuning.UDPAckEveryMs,
 		JobID: t.JobID, RouteID: t.RouteID, Destination: t.Destination, RelativePath: t.Plan.RelativePath,
 	}.Encode()
 	if err != nil {
@@ -61,12 +70,12 @@ func (udpExecutor) TransferFile(ctx context.Context, t *FileTask) error {
 	}
 
 	var wg sync.WaitGroup
-	errs := make([]error, len(ranges))
-	for i, r := range ranges {
+	errs := make([]error, len(ids))
+	for i, id := range ids {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[i] = sendUDPStream(ctx, t, addr, key, ids[i], r)
+			errs[i] = sendUDPStream(ctx, t, addr, key, id, chunks)
 		}()
 	}
 	wg.Wait()
@@ -82,17 +91,13 @@ func (udpExecutor) TransferFile(ctx context.Context, t *FileTask) error {
 	return nil
 }
 
-func sendUDPStream(ctx context.Context, t *FileTask, addr *net.UDPAddr, key, id uint32, r byteRange) (err error) {
-	stream := t.Progress.StartStream(id, uint64(r.offset), uint64(r.length))
+func sendUDPStream(ctx context.Context, t *FileTask, addr *net.UDPAddr, key, id uint32, chunks *chunkList) (err error) {
+	// The stream's share is decided as it goes, so it has no fixed range.
+	stream := t.Progress.StartStream(id, 0, 0)
 	defer func() { stream.Done(err) }()
-	if r.length == 0 {
+	if chunks.count() == 0 {
 		return nil
 	}
-	src, err := openRange(t.Plan, r.offset, r.length)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
 	conn, err := net.DialUDP("udp", nil, addr)
 	if err != nil {
 		return err
@@ -100,7 +105,7 @@ func sendUDPStream(ctx context.Context, t *FileTask, addr *net.UDPAddr, key, id 
 	defer conn.Close()
 	setUDPBuffers(conn, t.Tuning.UDPSocketRead, t.Tuning.UDPSocketWrite)
 	readsDisk := !IsSynthetic(t.Plan.SourcePath)
-	reader := &countingReader{r: src, onRead: func(n int) {
+	source := countedChunks{chunks, func(n int) {
 		if readsDisk {
 			t.Counters.ObserveDiskRead(n)
 		}
@@ -109,7 +114,6 @@ func sendUDPStream(ctx context.Context, t *FileTask, addr *net.UDPAddr, key, id 
 		Transport:     udpdataplane.NewUDPConnTransport(conn),
 		SessionKey:    key,
 		StreamID:      id,
-		BaseOffset:    uint64(r.offset),
 		MTU:           int(t.Tuning.UDPMTU),
 		Collector:     t.Counters,
 		FlowControl:   t.Tuning.UDPFlowControl,
@@ -117,8 +121,73 @@ func sendUDPStream(ctx context.Context, t *FileTask, addr *net.UDPAddr, key, id 
 		BatchPackets:  int(t.Tuning.UDPBatchPackets),
 		// Progress means received, not merely sent.
 		OnConfirmed: func(n int) { stream.Add(int64(n)) },
-	}, reader)
+	}, source)
 	return err
+}
+
+// Chunks are about a quarter of a stream's even share, so every stream takes
+// several and a slow one leaves little behind, within these bounds.
+const (
+	minChunk = 1 << 20
+	maxChunk = 64 << 20
+)
+
+// chunkList cuts a file into chunks that its streams take in turn.
+type chunkList struct {
+	plan  FilePlan
+	size  int64
+	chunk int64
+	next  atomic.Int64 // index of the next chunk to hand out
+	file  *os.File     // nil for synthetic sources; ReadAt is safe to share
+}
+
+func newChunkList(p FilePlan, streams int) (*chunkList, error) {
+	size := int64(p.Size)
+	c := &chunkList{plan: p, size: size, chunk: min(max(size/int64(4*max(streams, 1)), minChunk), maxChunk)}
+	if size > 0 && !IsSynthetic(p.SourcePath) {
+		f, err := os.Open(p.SourcePath)
+		if err != nil {
+			return nil, err
+		}
+		c.file = f
+	}
+	return c, nil
+}
+
+func (c *chunkList) count() int { return int((c.size + c.chunk - 1) / c.chunk) }
+
+// Next hands out chunks in file order, to whichever stream asks first.
+func (c *chunkList) Next() (uint64, io.Reader, error) {
+	off := (c.next.Add(1) - 1) * c.chunk
+	if off >= c.size {
+		return 0, nil, io.EOF
+	}
+	n := min(c.chunk, c.size-off)
+	if c.file == nil {
+		return uint64(off), io.LimitReader(zeroReader{}, n), nil
+	}
+	return uint64(off), io.NewSectionReader(c.file, off, n), nil
+}
+
+func (c *chunkList) Close() error {
+	if c.file == nil {
+		return nil
+	}
+	return c.file.Close()
+}
+
+// countedChunks reports bytes read from each chunk.
+type countedChunks struct {
+	*chunkList
+	onRead func(int)
+}
+
+func (c countedChunks) Next() (uint64, io.Reader, error) {
+	off, r, err := c.chunkList.Next()
+	if err != nil {
+		return 0, nil, err
+	}
+	return off, &countingReader{r: r, onRead: c.onRead}, nil
 }
 
 // udpControl resends packet until a control reply of kind want (or DONE, which

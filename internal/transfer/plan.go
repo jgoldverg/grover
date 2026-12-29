@@ -97,6 +97,14 @@ func SyntheticSource(size uint64, relPath string) string {
 	return fmt.Sprintf("%s://%d/%s", syntheticScheme, size, strings.Join(parts, "/"))
 }
 
+// Discard is a destination that receives files without storing them, like
+// /dev/null: everything else (packets, checksums, ACKs, progress) is real.
+// With synthetic:// sources it measures the network and protocol alone.
+const Discard = "discard://"
+
+// IsDiscard reports whether a destination is Discard.
+func IsDiscard(dest string) bool { return strings.TrimSpace(dest) == Discard }
+
 // IsSynthetic reports whether a source is a synthetic payload.
 func IsSynthetic(src string) bool {
 	return strings.HasPrefix(strings.TrimSpace(src), syntheticScheme+"://")

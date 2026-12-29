@@ -63,6 +63,46 @@ class ReservationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             survey.reservation_window(dict(self.profile, start_delay_hours=0.5))
 
+    def test_whole_host_takes_only_empty_workers_and_all_their_cores(self):
+        profile = json.loads(json.dumps(self.profile))
+        profile['vm']['whole_host'] = True
+        records = [
+            dict(name='salt-w1', state='Active', cores_capacity=64, cores_available=32,
+                 ram_capacity=512, ram_available=256, disk_available=1000, nic_basic_available=2),
+            dict(name='salt-w2', state='Active', cores_capacity=64, cores_available=64,
+                 ram_capacity=512, ram_available=512, disk_available=1000, nic_basic_available=2),
+            dict(name='dall-w1', state='Active', cores_allocated=0, cores_available=128,
+                 ram_allocated=0, ram_available=512, disk_available=1000, nic_basic_available=2),
+            dict(name='newy-w1', state='Active', cores_available=64,
+                 ram_available=512, disk_available=1000, nic_basic_available=2),
+        ]
+        workers = survey.eligible_workers(records, profile)
+        # salt-w1 has other VMs; dall-w1 has more cores than one VM can take;
+        # newy-w1 reports no allocation, so it cannot be shown to be empty.
+        self.assertEqual([w['name'] for w in workers], ['salt-w2'])
+        self.assertEqual(workers[0]['requested_cores'], 64)
+        self.assertEqual(workers[0]['requested_ram_gb'], 256)
+
+    def test_every_node_gets_the_same_size(self):
+        profile = json.loads(json.dumps(self.profile))
+        profile['vm'].update(cores=64, min_cores=16, ram_gb=256, min_ram_gb=64)
+        self.records[0].update(cores_available=64, ram_available=300)
+        self.records[1].update(cores_available=24, ram_available=100)
+        self.records[2].update(cores_available=48, ram_available=256)
+        workers = survey.select_workers(self.records, profile)
+        self.assertEqual({w['requested_cores'] for w in workers.values()}, {24})
+        # RAM is rounded down to a VM size FABRIC has: 100 GB free -> 64.
+        self.assertEqual({w['requested_ram_gb'] for w in workers.values()}, {64})
+
+    def test_ram_requests_are_fabric_sizes_that_fit(self):
+        profile = json.loads(json.dumps(self.profile))
+        profile['vm'].update(cores=64, min_cores=16, ram_gb=256, min_ram_gb=64)
+        for record, free in zip(self.records, (286, 182, 300)):
+            record.update(cores_available=64, ram_available=free)
+        workers = survey.select_workers(self.records, profile)
+        # 182 GB free would round up to 256 and be refused; 128 fits.
+        self.assertEqual({w['requested_ram_gb'] for w in workers.values()}, {128})
+
     def test_avoided_hosts_are_never_chosen(self):
         profile = dict(self.profile, avoid_hosts=['salt-w1'])
         self.assertNotIn('grover-a', survey.select_workers(self.records, profile))
@@ -99,6 +139,50 @@ class ReservationTests(unittest.TestCase):
             sl.delete.assert_called_once()
             self.assertFalse(path.exists())
             self.assertEqual(len(list(Path(d).glob('reservation.deleted-*.json'))), 1)
+
+    def test_discard_waits_until_fabric_accepts_the_delete(self):
+        manager = MagicMock()
+        manager.get_slice.return_value.delete.side_effect = [
+            Exception("Unable to delete Slices ['s1'] that are not yet stable, try again later"),
+            Exception("Unable to delete Slices ['s1'] that are not yet stable, try again later"),
+            None]
+        manager.get_slices.return_value = []
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/'reservation.json'
+            survey.save_json(path, dict(slice_id='s1', slice_name='x'))
+            with patch('survey.time.sleep') as sleep, contextlib.redirect_stdout(io.StringIO()):
+                survey.discard(manager, path)
+            self.assertEqual(manager.get_slice.return_value.delete.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+            self.assertFalse(path.exists())
+
+    def test_discard_gives_up_on_other_errors(self):
+        manager = MagicMock()
+        manager.get_slice.return_value.delete.side_effect = Exception('permission denied')
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/'reservation.json'
+            survey.save_json(path, dict(slice_id='s1', slice_name='x'))
+            with self.assertRaises(Exception):
+                survey.discard(manager, path)
+            self.assertTrue(path.exists())
+
+    def test_insufficient_resources_host_is_avoided_next_time(self):
+        node = MagicMock()
+        node.get_name.return_value, node.get_host.return_value = 'grover-b', 'newy-w1'
+        node.get_reservation_state.return_value = None
+        manager = MagicMock()
+        sl = manager.get_slice.return_value
+        sl.get_nodes.return_value = [node]
+        sl.is_dead_or_closing.return_value = True
+        sl.get_state.return_value = 'Closing'
+        sl.get_error_messages.return_value = [dict(sliver=node,
+            notice='Insufficient Resources: newy-w1 cannot serve the requested sliver')]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/'reservation.json'
+            survey.save_json(path, dict(slice_id='s1', slice_name='x', profile=self.profile))
+            with self.assertRaises(survey.SliceFailed) as failure:
+                survey.configure(manager, path, 30)
+        self.assertEqual(failure.exception.hosts, ['newy-w1'])
 
     def test_uncertain_submission_keeps_state(self):
         manager = MagicMock()
@@ -237,6 +321,33 @@ class WaitingMessageTests(unittest.TestCase):
         self.assertIn('VMs: grover-a Active', survey.waiting_message(
             'Configuring', start, start, 'grover-a Active, grover-b Ticketed'))
         self.assertIn('ModifyOK', survey.waiting_message('ModifyOK', start, start))
+
+
+class StateTest(unittest.TestCase):
+    def test_state_lives_under_the_slice_name(self):
+        self.assertEqual(survey.state_path_for('grover-x'),
+                         survey.ROOT/'experiments'/'fabric'/'grover-x'/'reservation.json')
+
+    def test_ended_slice_is_set_aside(self):
+        manager = MagicMock()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/'reservation.json'
+            survey.save_json(path, dict(slice_id='s1', slice_name='x'))
+            manager.get_slice.return_value.is_dead_or_closing.return_value = False
+            self.assertFalse(survey.set_aside_if_gone(manager, path))
+            self.assertTrue(path.exists())
+            manager.get_slice.side_effect = Exception('Slice not found: s1')
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(survey.set_aside_if_gone(manager, path))
+            self.assertFalse(path.exists())
+            self.assertEqual(len(list(Path(d).glob('reservation.ended-*.json'))), 1)
+
+    def test_uncertain_submission_is_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/'reservation.json'
+            survey.save_json(path, dict(slice_name='x'))
+            self.assertFalse(survey.set_aside_if_gone(MagicMock(), path))
+            self.assertTrue(path.exists())
 
 
 if __name__ == '__main__':

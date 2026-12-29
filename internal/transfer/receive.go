@@ -217,8 +217,10 @@ func (j *receiveJob) metricsLocked(c metrics.Snapshot) *pb.ReceiveMetrics {
 			m.QueueDrops += s.queueDrops
 			if s.queue != nil {
 				m.QueueDrops += s.queue.dropped.Load()
-				m.QueuePackets += uint64(len(s.queue.ch))
-				m.QueueCapacity += uint64(cap(s.queue.ch))
+				for _, ch := range s.queue.streams {
+					m.QueuePackets += uint64(len(ch))
+					m.QueueCapacity += uint64(cap(ch))
+				}
 			}
 		}
 	}

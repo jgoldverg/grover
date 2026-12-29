@@ -93,11 +93,11 @@ func (m *endpoints) listenDestination(ctx context.Context, ep *endpoint) error {
 	ep.pb.Token = wire.NewToken()
 	var err error
 	if ep.pb.Protocol == pb.DataProtocol_DATA_PROTOCOL_UDP {
-		ep.lease, err = m.ports.AllocateUDP()
+		ep.lease, err = m.ports.AllocateUDPShared(udpReaders)
 		if err != nil {
 			return err
 		}
-		go newUDPEndpoint(ctx, ep.lease.UDP, ep.pb.Token, m.recv, m.tuning).serve()
+		go newUDPEndpoint(ctx, ep.lease.Readers, ep.pb.Token, m.recv, m.tuning).serve()
 	} else {
 		ep.lease, err = m.ports.AllocateTCP()
 		if err != nil {

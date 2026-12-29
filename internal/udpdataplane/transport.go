@@ -33,12 +33,52 @@ type batchWriter interface {
 	WriteBatch(packets [][]byte) (int, error)
 }
 
-// UDPConnTransport is a Transport over a UDP socket.
+// UDPConnTransport is a Transport over a UDP socket. It reuses its batch
+// messages, so one goroutine may call ReadBatch and one WriteBatch, but not
+// two the same.
 type UDPConnTransport struct {
 	*net.UDPConn
+	reader, writer batchConn
+	rmsgs, wmsgs   []ipv4.Message
+	raw            syscall.RawConn // for PollPacket
+	deadline       bool            // a read deadline is set
 }
 
-func NewUDPConnTransport(conn *net.UDPConn) *UDPConnTransport { return &UDPConnTransport{conn} }
+// SetReadDeadline records whether a deadline is set, so PollPacket can clear
+// it only when needed.
+func (t *UDPConnTransport) SetReadDeadline(d time.Time) error {
+	t.deadline = !d.IsZero()
+	return t.UDPConn.SetReadDeadline(d)
+}
+
+// batchConn is ipv4.PacketConn or ipv6.PacketConn; their Message types are
+// the same.
+type batchConn interface {
+	ReadBatch(ms []ipv4.Message, flags int) (int, error)
+	WriteBatch(ms []ipv4.Message, flags int) (int, error)
+}
+
+func NewUDPConnTransport(conn *net.UDPConn) *UDPConnTransport {
+	return &UDPConnTransport{UDPConn: conn}
+}
+
+func (t *UDPConnTransport) batchConn(family net.Addr) batchConn {
+	if isIPv6(family) {
+		return ipv6.NewPacketConn(t.UDPConn)
+	}
+	return ipv4.NewPacketConn(t.UDPConn)
+}
+
+// messages returns n reusable messages of one buffer each.
+func messages(msgs *[]ipv4.Message, n int) []ipv4.Message {
+	if cap(*msgs) < n {
+		*msgs = make([]ipv4.Message, n)
+		for i := range *msgs {
+			(*msgs)[i].Buffers = make([][]byte, 1)
+		}
+	}
+	return (*msgs)[:n]
+}
 
 func (t *UDPConnTransport) ReadPacket(buf []byte) (int, *net.UDPAddr, error) {
 	return t.ReadFromUDP(buf)
@@ -62,14 +102,19 @@ func (t *UDPConnTransport) WriteBatch(packets [][]byte) (int, error) {
 		}
 		return len(packets), nil
 	}
-	msgs := make([]ipv4.Message, len(packets))
+	if t.writer == nil {
+		t.writer = t.batchConn(t.RemoteAddr())
+	}
+	msgs := messages(&t.wmsgs, len(packets))
+	remote := t.RemoteAddr()
 	for i, p := range packets {
-		msgs[i] = ipv4.Message{Buffers: [][]byte{p}, Addr: t.RemoteAddr()}
+		msgs[i].Buffers[0], msgs[i].Addr, msgs[i].N = p, remote, 0
 	}
-	if isIPv6(t.RemoteAddr()) {
-		return ipv6.NewPacketConn(t.UDPConn).WriteBatch(msgs, 0)
+	n, err := t.writer.WriteBatch(msgs, 0)
+	for i := range msgs {
+		msgs[i].Buffers[0] = nil // do not keep packets alive
 	}
-	return ipv4.NewPacketConn(t.UDPConn).WriteBatch(msgs, 0)
+	return n, err
 }
 
 // PacketBuffer is one slot of a batch read.
@@ -90,20 +135,20 @@ func (t *UDPConnTransport) ReadBatch(slots []PacketBuffer) (int, error) {
 		slots[0].N, slots[0].Addr = n, addr
 		return 1, nil
 	}
-	msgs := make([]ipv4.Message, len(slots))
+	if t.reader == nil {
+		t.reader = t.batchConn(t.LocalAddr())
+	}
+	msgs := messages(&t.rmsgs, len(slots))
 	for i := range slots {
-		msgs[i].Buffers = [][]byte{slots[i].Bytes}
+		msgs[i].Buffers[0], msgs[i].Addr, msgs[i].N = slots[i].Bytes, nil, 0
 	}
-	var n int
-	var err error
-	if isIPv6(t.LocalAddr()) {
-		n, err = ipv6.NewPacketConn(t.UDPConn).ReadBatch(msgs, 0)
-	} else {
-		n, err = ipv4.NewPacketConn(t.UDPConn).ReadBatch(msgs, 0)
-	}
+	n, err := t.reader.ReadBatch(msgs, 0)
 	for i := 0; i < n; i++ {
 		slots[i].N = msgs[i].N
 		slots[i].Addr, _ = msgs[i].Addr.(*net.UDPAddr)
+	}
+	for i := range msgs {
+		msgs[i].Buffers[0] = nil
 	}
 	return max(n, 0), err
 }

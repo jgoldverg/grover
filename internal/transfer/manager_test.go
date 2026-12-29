@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,6 +19,8 @@ import (
 	"github.com/jgoldverg/grover/internal/dataport"
 	"github.com/jgoldverg/grover/internal/pb"
 	"github.com/jgoldverg/grover/internal/tuning"
+	"github.com/jgoldverg/grover/internal/udpdataplane"
+	"github.com/jgoldverg/grover/internal/udpwire"
 	"github.com/jgoldverg/grover/internal/wire"
 )
 
@@ -408,16 +411,32 @@ func TestParseSocketDrops(t *testing.T) {
 // must not hide a deadline that has passed.
 func TestChanTransportDeadlineBeatsWaitingPackets(t *testing.T) {
 	ch := make(chan udpPacket, 1)
-	ch <- udpPacket{data: []byte("x")}
+	buf := udpdataplane.GetBuffer()
+	(*buf)[0] = 'x'
+	ch <- udpPacket{buf: buf, n: 1}
 	tr := &chanTransport{ch: ch, clock: new(receiveClock)}
 	_ = tr.SetReadDeadline(time.Now().Add(-time.Second))
 	if _, _, err := tr.ReadPacket(make([]byte, 8)); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("got %v", err)
 	}
 	_ = tr.SetReadDeadline(time.Now().Add(time.Second))
-	if n, _, err := tr.ReadPacket(make([]byte, 8)); n != 1 || err != nil {
+	got := make([]byte, 8)
+	if n, _, err := tr.ReadPacket(got); n != 1 || err != nil || got[0] != 'x' {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
+}
+
+// A lent packet arrives in the buffer it was dispatched in, uncopied.
+func TestChanTransportLendsTheDispatchedBuffer(t *testing.T) {
+	ch := make(chan udpPacket, 1)
+	buf := udpdataplane.GetBuffer()
+	ch <- udpPacket{buf: buf, n: 3}
+	tr := &chanTransport{ch: ch, clock: new(receiveClock)}
+	got, n, _, err := tr.ReadOwned()
+	if err != nil || got != buf || n != 3 {
+		t.Fatalf("got %p n=%d err=%v, want %p", got, n, err, buf)
+	}
+	udpdataplane.PutBuffer(got)
 }
 
 func TestFinishedFileReleasesQueueKeepsDrops(t *testing.T) {
@@ -428,14 +447,222 @@ func TestFinishedFileReleasesQueueKeepsDrops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	q := &udpSession{ch: make(chan udpPacket, 4)}
+	q := &udpSession{streams: map[uint32]chan udpPacket{1: make(chan udpPacket, 4), 2: make(chan udpPacket, 4)}}
 	q.dropped.Store(7)
 	h.setQueue(q, conn)
+	if m := h.j.snapshot(pb.FileView_FILE_VIEW_NONE).Receive; m.QueueCapacity != 8 {
+		t.Errorf("running: queue capacity %d, want both streams' 8", m.QueueCapacity)
+	}
 	h.Done(nil)
 	if h.s.queue != nil {
 		t.Error("finished file still holds its packet queue")
 	}
 	if m := h.j.snapshot(pb.FileView_FILE_VIEW_NONE).Receive; m.QueueDrops != 7 || m.QueueCapacity != 0 {
 		t.Errorf("%v", m)
+	}
+}
+
+// A repeated START is answered READY only once the file is ready to receive;
+// before that the sender's next START gets the answer.
+func TestRepeatedStartWaitsUntilTheFileIsReady(t *testing.T) {
+	listen := func() *net.UDPConn {
+		c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	conn, sender := listen(), listen()
+	token := wire.NewToken()
+	e := newUDPEndpoint(context.Background(), []*net.UDPConn{conn}, token, newReceiver("", nil), tuning.Defaults())
+	sess := &udpSession{streams: map[uint32]chan udpPacket{1: make(chan udpPacket, 1)}}
+	e.sessions[7] = sess
+	start := wire.UDPStartPacket{SessionKey: 7, Token: token, FileSize: 10, StreamIDs: []uint32{1}}
+	reply := func() (byte, bool) {
+		_ = sender.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		buf := make([]byte, 256)
+		n, err := sender.Read(buf)
+		if err != nil {
+			return 0, false
+		}
+		kind, _, ok := wire.PeekUDPControl(buf[:n])
+		return kind, ok
+	}
+	e.handleStart(start, sender.LocalAddr().(*net.UDPAddr))
+	if kind, ok := reply(); ok {
+		t.Fatalf("answered %d while the file was not ready", kind)
+	}
+	sess.ready.Store(true)
+	e.handleStart(start, sender.LocalAddr().(*net.UDPAddr))
+	if kind, ok := reply(); !ok || kind != wire.UDPReady {
+		t.Fatalf("got %d (%v), want READY", kind, ok)
+	}
+}
+
+// An endpoint reads all its sockets, and a file's streams may arrive on
+// different ones (on Linux the kernel spreads flows across a reuse-port
+// group); the file still completes.
+func TestUDPEndpointReadsEverySocket(t *testing.T) {
+	listen := func() *net.UDPConn {
+		c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	a, b, sender := listen(), listen(), listen()
+	token := wire.NewToken()
+	dir := t.TempDir()
+	e := newUDPEndpoint(context.Background(), []*net.UDPConn{a, b}, token, newReceiver("", nil), tuning.Defaults())
+	go e.serve()
+
+	start, err := wire.UDPStartPacket{SessionKey: 9, Token: token, FileSize: 8, StreamIDs: []uint32{1, 2},
+		JobID: "j", RouteID: "r", Destination: dir, RelativePath: "f.bin"}.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	await := func(want byte) {
+		t.Helper()
+		buf := make([]byte, 2048)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			_ = sender.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+			n, err := sender.Read(buf)
+			if err != nil {
+				if want == wire.UDPReady {
+					_, _ = sender.WriteToUDP(start, a.LocalAddr().(*net.UDPAddr)) // as the sender resends
+				}
+				continue
+			}
+			if kind, _, ok := wire.PeekUDPControl(buf[:n]); ok && kind == want {
+				return
+			}
+		}
+		t.Fatalf("no %d from the receiver", want)
+	}
+	if _, err := sender.WriteToUDP(start, a.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	await(wire.UDPReady)
+	// Stream 1 to one socket, stream 2 to the other.
+	for i, to := range []*net.UDPConn{a, b} {
+		id := uint32(i + 1)
+		pkt := make([]byte, 64)
+		copy(pkt[26:], fmt.Sprintf("s%d..", id))
+		n, err := udpwire.EncodeDataPacketInPlace(pkt, 9, id, 1, uint64(i*4), 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sender.WriteToUDP(pkt[:n], to.LocalAddr().(*net.UDPAddr)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	await(wire.UDPDone)
+	got, err := os.ReadFile(filepath.Join(dir, "f.bin"))
+	if err != nil || string(got) != "s1..s2.." {
+		t.Fatalf("file %q, %v", got, err)
+	}
+}
+
+// discard:// receives over TCP and UDP (and copies locally) without storing
+// anything; the job still completes with every byte counted at both ends.
+func TestDiscardDestination(t *testing.T) {
+	const size = 3 << 20
+	for _, proto := range []pb.DataProtocol{pb.DataProtocol_DATA_PROTOCOL_TCP, pb.DataProtocol_DATA_PROTOCOL_UDP} {
+		t.Run(proto.String(), func(t *testing.T) {
+			src, dst, _ := pairOverNetwork(t, proto)
+			_, err := src.StartJob(context.Background(), &pb.StartJobRequest{
+				JobId: "discard", SessionId: "s1", Destination: Discard,
+				Sources: []string{SyntheticSource(size, "a.bin"), SyntheticSource(size, "b.bin")},
+				Tuning:  &pb.Tuning{Concurrency: 2, Parallelism: 4},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			final := waitJob(t, src, "discard")
+			if final.GetState() != pb.RuntimeState_RUNTIME_STATE_DONE || final.GetBytesDone() != 2*size {
+				t.Fatalf("job ended %s with %d bytes: %s", final.GetState(), final.GetBytesDone(), final.GetError())
+			}
+			recv, err := dst.GetJob("discard", pb.FileView_FILE_VIEW_NONE)
+			if err != nil || recv.GetBytesDone() != 2*size {
+				t.Fatalf("receiver counted %d bytes: %v", recv.GetBytesDone(), err)
+			}
+		})
+	}
+	t.Run("local", func(t *testing.T) {
+		m := newTestManager(t, newFakeSessions())
+		if _, err := m.StartJob(context.Background(), &pb.StartJobRequest{JobId: "local-discard", Destination: Discard,
+			Sources: []string{SyntheticSource(size, "c.bin")}}); err != nil {
+			t.Fatal(err)
+		}
+		if final := waitJob(t, m, "local-discard"); final.GetState() != pb.RuntimeState_RUNTIME_STATE_DONE {
+			t.Fatalf("local copy ended %s: %s", final.GetState(), final.GetError())
+		}
+	})
+	if _, err := newTestManager(t, newFakeSessions()).StartJob(context.Background(),
+		&pb.StartJobRequest{Destination: "relative", Sources: []string{SyntheticSource(1, "x")}}); err == nil {
+		t.Fatal("a relative destination is still rejected")
+	}
+}
+
+// A UDP file larger than a chunk is cut into chunks that its streams share,
+// so it arrives intact however the streams divide the work.
+func TestUDPStreamsShareChunks(t *testing.T) {
+	src, dst, _ := pairOverNetwork(t, pb.DataProtocol_DATA_PROTOCOL_UDP)
+	srcDir, dstDir := t.TempDir(), t.TempDir()
+	data := make([]byte, 6<<20+777) // 7 chunks of 1 MiB for 4 streams
+	_, _ = rand.Read(data)
+	if err := os.WriteFile(filepath.Join(srcDir, "big.bin"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.StartJob(context.Background(), &pb.StartJobRequest{JobId: "chunks", SessionId: "s1", Destination: dstDir,
+		Sources: []string{filepath.Join(srcDir, "big.bin")}, Tuning: &pb.Tuning{Parallelism: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	if final := waitJob(t, src, "chunks"); final.GetState() != pb.RuntimeState_RUNTIME_STATE_DONE {
+		t.Fatalf("job ended %s: %s", final.GetState(), final.GetError())
+	}
+	sameFile(t, filepath.Join(srcDir, "big.bin"), filepath.Join(dstDir, "big.bin"))
+	if recv, err := dst.GetJob("chunks", pb.FileView_FILE_VIEW_NONE); err != nil || recv.GetBytesDone() != uint64(len(data)) {
+		t.Fatalf("receiver counted %d bytes: %v", recv.GetBytesDone(), err)
+	}
+}
+
+func TestChunkList(t *testing.T) {
+	for _, tc := range []struct {
+		size           uint64
+		streams, count int
+		chunk          int64
+	}{
+		{size: 0, streams: 4, count: 0, chunk: minChunk},
+		{size: 300_000, streams: 4, count: 1, chunk: minChunk},   // small: one chunk, so one stream
+		{size: 16 << 20, streams: 4, count: 16, chunk: minChunk}, // 16 MiB/16 = 1 MiB
+		{size: 4 << 30, streams: 16, count: 64, chunk: maxChunk}, // capped at 64 MiB
+		{size: 1 << 30, streams: 16, count: 64, chunk: 16 << 20}, // a quarter of each share
+	} {
+		c, err := newChunkList(FilePlan{SourcePath: SyntheticSource(tc.size, "x"), Size: tc.size}, tc.streams)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.chunk != tc.chunk || c.count() != tc.count {
+			t.Errorf("%d bytes, %d streams: %d chunks of %d, want %d of %d", tc.size, tc.streams, c.count(), c.chunk, tc.count, tc.chunk)
+		}
+		var total int64
+		for {
+			off, r, err := c.Next()
+			if err != nil {
+				break
+			}
+			if int64(off) != total {
+				t.Fatalf("chunk at %d, want %d", off, total)
+			}
+			n, _ := io.Copy(io.Discard, r)
+			total += n
+		}
+		if total != int64(tc.size) {
+			t.Errorf("chunks cover %d of %d bytes", total, tc.size)
+		}
 	}
 }

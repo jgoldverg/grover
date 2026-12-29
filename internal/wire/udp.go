@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+
+	"github.com/jgoldverg/grover/internal/udpwire"
 )
 
 // UDP control packets share the destination's data socket with udpwire data
@@ -16,7 +18,7 @@ import (
 const (
 	udpMagic           = "GRVRUDP2"
 	udpPrefixLen       = len(udpMagic) + 1 + 4
-	maxUDPPayload      = 65507
+	maxUDPPayload      = udpwire.MaxDatagram
 	UDPStart      byte = 1 // sender -> receiver: open a file session (resent until READY/DONE)
 	UDPReady      byte = 2 // receiver -> sender: session accepted, send data
 	UDPDone       byte = 3 // receiver -> sender: file complete and synced
@@ -33,7 +35,6 @@ type UDPStartPacket struct {
 	// Receiver-side tuning for this file; zero means the receiver's default.
 	AckEveryPackets uint32
 	AckEveryMs      uint32
-	WriteFlushBytes uint64
 	JobID           string
 	RouteID         string
 	Destination     string
@@ -53,7 +54,6 @@ func (s UDPStartPacket) Encode() ([]byte, error) {
 	buf = binary.BigEndian.AppendUint64(buf, s.FileSize)
 	buf = binary.BigEndian.AppendUint32(buf, s.AckEveryPackets)
 	buf = binary.BigEndian.AppendUint32(buf, s.AckEveryMs)
-	buf = binary.BigEndian.AppendUint64(buf, s.WriteFlushBytes)
 	buf = binary.BigEndian.AppendUint16(buf, uint16(len(s.StreamIDs)))
 	for _, id := range s.StreamIDs {
 		if id == 0 {
@@ -90,7 +90,7 @@ func DecodeUDPStart(p []byte) (s UDPStartPacket, ok bool, err error) {
 		}
 		return nil
 	}
-	if err := need(TokenLen + 8 + 4 + 4 + 8 + 2); err != nil {
+	if err := need(TokenLen + 8 + 4 + 4 + 2); err != nil {
 		return s, true, err
 	}
 	s.Token = append([]byte(nil), b[:TokenLen]...)
@@ -98,9 +98,8 @@ func DecodeUDPStart(p []byte) (s UDPStartPacket, ok bool, err error) {
 	s.FileSize = binary.BigEndian.Uint64(b)
 	s.AckEveryPackets = binary.BigEndian.Uint32(b[8:])
 	s.AckEveryMs = binary.BigEndian.Uint32(b[12:])
-	s.WriteFlushBytes = binary.BigEndian.Uint64(b[16:])
-	n := int(binary.BigEndian.Uint16(b[24:]))
-	b = b[26:]
+	n := int(binary.BigEndian.Uint16(b[16:]))
+	b = b[18:]
 	if n == 0 {
 		return s, true, errors.New("udp start packet has no streams")
 	}

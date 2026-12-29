@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
-	"path/filepath"
 
 	"github.com/jgoldverg/grover/internal/metrics"
 	"github.com/jgoldverg/grover/internal/pb"
@@ -79,24 +77,17 @@ type localExecutor struct{}
 func (localExecutor) TransferFile(ctx context.Context, t *FileTask) (err error) {
 	stream := t.Progress.StartStream(1, 0, t.Plan.Size)
 	defer func() { stream.Done(err) }()
-	dstPath, err := DestinationPath(t.Destination, t.Plan.RelativePath)
-	if err != nil {
-		return err
-	}
 	src, err := openRange(t.Plan, 0, int64(t.Plan.Size))
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-		return err
-	}
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	dst, err := openDestination(t.Destination, t.Plan.RelativePath, t.Plan.Size)
 	if err != nil {
 		return err
 	}
 	readsDisk := !IsSynthetic(t.Plan.SourcePath)
-	w := &countingWriter{w: dst, onWrite: func(n int) {
+	w := &countingWriter{w: io.NewOffsetWriter(dst, 0), onWrite: func(n int) {
 		if readsDisk {
 			t.Counters.ObserveDiskRead(n)
 		}

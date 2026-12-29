@@ -66,6 +66,7 @@ func (e ends) subtract(prev ends) ends {
 		out.src = &pb.Job{Protocol: e.src.GetProtocol(), Send: &pb.SendMetrics{
 			SourceSeconds: s.GetSourceSeconds() - p.GetSourceSeconds(), SendSeconds: s.GetSendSeconds() - p.GetSendSeconds(),
 			WindowSeconds: s.GetWindowSeconds() - p.GetWindowSeconds(), ConfirmSeconds: s.GetConfirmSeconds() - p.GetConfirmSeconds(),
+			PacingSeconds: s.GetPacingSeconds() - p.GetPacingSeconds(), PacingRateBps: s.GetPacingRateBps(),
 			TcpBusySeconds:          s.GetTcpBusySeconds() - p.GetTcpBusySeconds(),
 			TcpRwndLimitedSeconds:   s.GetTcpRwndLimitedSeconds() - p.GetTcpRwndLimitedSeconds(),
 			TcpSndbufLimitedSeconds: s.GetTcpSndbufLimitedSeconds() - p.GetTcpSndbufLimitedSeconds(),
@@ -95,9 +96,12 @@ func (e ends) limitedBy() string {
 			return fmt.Sprintf("receiver disk (%d%% of its time writing, %d%% syncing)", pct(share(r.GetWriteSeconds(), total)), pct(share(r.GetSyncSeconds(), total)))
 		case cpu >= 0.6:
 			return fmt.Sprintf("receiver CPU (%d%% of its time processing packets)", pct(cpu))
+		case disk+cpu >= 0.75:
+			return fmt.Sprintf("receiver busy (%d%% of its time: %d%% processing packets, %d%% writing)",
+				pct(disk+cpu), pct(cpu), pct(disk))
 		}
 	}
-	if total := s.GetSourceSeconds() + s.GetSendSeconds() + s.GetWindowSeconds() + s.GetConfirmSeconds(); total > 0 {
+	if total := sendTotal(s); total > 0 {
 		switch {
 		case share(s.GetSourceSeconds(), total) >= 0.5:
 			return fmt.Sprintf("source (%d%% of the sender's time reading it)", pct(share(s.GetSourceSeconds(), total)))
@@ -105,6 +109,9 @@ func (e ends) limitedBy() string {
 			return fmt.Sprintf("receiver finishing (%d%% of the sender's time waiting for confirmation)", pct(share(s.GetConfirmSeconds(), total)))
 		case e.src.GetProtocol() == pb.DataProtocol_DATA_PROTOCOL_UDP && share(s.GetWindowSeconds(), total) >= 0.5:
 			return fmt.Sprintf("UDP window (%d%% of the sender's time waiting for ACKs)", pct(share(s.GetWindowSeconds(), total)))
+		case share(s.GetPacingSeconds(), total) >= 0.5:
+			return fmt.Sprintf("pacing: the path delivers no faster (%d%% of the sender's time keeping to the rate BBR measured)",
+				pct(share(s.GetPacingSeconds(), total)))
 		case share(s.GetSendSeconds(), total) >= 0.5:
 			busy := s.GetTcpBusySeconds()
 			switch {
@@ -130,15 +137,22 @@ func (e ends) limitedBy() string {
 func (e ends) metricLines() []string {
 	var out []string
 	add := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
-	if m := e.src.GetSend(); m != nil && m.GetSourceSeconds()+m.GetSendSeconds()+m.GetWindowSeconds()+m.GetConfirmSeconds() > 0 {
+	if m := e.src.GetSend(); m != nil && sendTotal(m) > 0 {
 		udp := e.src.GetProtocol() == pb.DataProtocol_DATA_PROTOCOL_UDP
 		line := fmt.Sprintf("sender\ttime: source %s, send %s", seconds(m.GetSourceSeconds()), seconds(m.GetSendSeconds()))
 		if udp {
 			line += ", window " + seconds(m.GetWindowSeconds())
+			if m.GetPacingSeconds() > 0 {
+				line += ", pacing " + seconds(m.GetPacingSeconds())
+			}
 		}
 		out = append(out, line+", confirm "+seconds(m.GetConfirmSeconds()))
 		if m.GetWindowBytes() > 0 || m.GetInflightBytes() > 0 {
-			add("\twindow %s, in flight %s", formatBytes(m.GetWindowBytes()), formatBytes(m.GetInflightBytes()))
+			flight := fmt.Sprintf("\twindow %s, in flight %s", formatBytes(m.GetWindowBytes()), formatBytes(m.GetInflightBytes()))
+			if m.GetPacingRateBps() > 0 {
+				flight += ", pacing at " + formatRate(m.GetPacingRateBps())
+			}
+			out = append(out, flight)
 		}
 		if m.GetRttLastMs() > 0 {
 			rtt := fmt.Sprintf("\trtt min %.1f ms, last %.1f ms", m.GetRttMinMs(), m.GetRttLastMs())
@@ -187,6 +201,9 @@ func (e ends) liveLines(recent ends) []string {
 	}
 	if m.GetInflightBytes() > 0 {
 		detail = append(detail, fmt.Sprintf("in flight %s of %s", formatBytes(m.GetInflightBytes()), formatBytes(m.GetWindowBytes())))
+	}
+	if m.GetPacingRateBps() > 0 {
+		detail = append(detail, "pacing at "+formatRate(m.GetPacingRateBps()))
 	}
 	if m.GetRttLastMs() > 0 {
 		detail = append(detail, fmt.Sprintf("rtt %.0f (min %.0f) ms", m.GetRttLastMs(), m.GetRttMinMs()))
@@ -244,4 +261,9 @@ func (a *app) getBoth(ctx context.Context, c *client.Conn, id string, view pb.Fi
 		return ends{}, err
 	}
 	return a.bothEnds(ctx, j), nil
+}
+
+// sendTotal is the sender's accounted time, in stream-seconds.
+func sendTotal(s *pb.SendMetrics) float64 {
+	return s.GetSourceSeconds() + s.GetSendSeconds() + s.GetWindowSeconds() + s.GetPacingSeconds() + s.GetConfirmSeconds()
 }

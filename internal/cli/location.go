@@ -11,7 +11,7 @@ import (
 // location is a transfer argument: a path on a node.
 type location struct {
 	Node string // profile name or host:port; empty means the default node
-	Path string // absolute path, or synthetic://... for sources
+	Path string // absolute path, synthetic://... (sources) or discard:// (destinations)
 }
 
 // parseLocation accepts:
@@ -22,16 +22,20 @@ type location struct {
 //	[::1]:22444:/abs/path     IPv6 address
 //	synthetic://<bytes>/name  generated zeros (sources only)
 //	uc:synthetic://<bytes>/n  generated zeros on node uc
+//	discard://, uc:discard:// received and thrown away (destinations only)
 func parseLocation(raw string) (location, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return location{}, fmt.Errorf("empty location")
 	}
-	if transfer.IsSynthetic(s) || strings.HasPrefix(s, "/") {
+	if transfer.IsSynthetic(s) || transfer.IsDiscard(s) || strings.HasPrefix(s, "/") {
 		return location{Path: s}, nil
 	}
 	if i := strings.Index(s, ":synthetic://"); i > 0 {
 		return location{Node: s[:i], Path: s[i+1:]}, nil
+	}
+	if node, ok := strings.CutSuffix(s, ":"+transfer.Discard); ok && node != "" {
+		return location{Node: node, Path: transfer.Discard}, nil
 	}
 	i := strings.Index(s, ":/")
 	if i <= 0 {
@@ -51,6 +55,9 @@ func parseLocations(args []string) (srcs []location, dst location, err error) {
 		l, err := parseLocation(raw)
 		if err != nil {
 			return nil, dst, err
+		}
+		if transfer.IsDiscard(l.Path) {
+			return nil, dst, fmt.Errorf("%s is a destination, not a source", transfer.Discard)
 		}
 		srcs = append(srcs, l)
 	}

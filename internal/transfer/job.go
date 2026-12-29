@@ -226,6 +226,7 @@ func (j *job) sendMetrics(c metrics.Snapshot) *pb.SendMetrics {
 	m := &pb.SendMetrics{
 		SourceSeconds: c.Phases[metrics.Source].Seconds(), SendSeconds: c.Phases[metrics.Send].Seconds(),
 		WindowSeconds: c.Phases[metrics.Window].Seconds(), ConfirmSeconds: c.Phases[metrics.Confirm].Seconds(),
+		PacingSeconds: c.Phases[metrics.Pacing].Seconds(), PacingRateBps: float64(c.PacingRate),
 		BytesConfirmed: c.Confirmed, InflightBytes: c.Inflight, WindowBytes: c.Window,
 		RttMinMs: c.RTTMinMs, RttLastMs: c.RTTLastMs, RttMaxMs: c.RTTMaxMs,
 		PacketsSent: c.PacketsSent, RetransmitsGap: c.ResentGap, RetransmitsTimeout: c.ResentTimeout,

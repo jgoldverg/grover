@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"syscall"
@@ -59,6 +62,7 @@ func run(args []string) error {
 	fs.StringVar(&cfg.JobLogDir, "job-log-dir", cfg.JobLogDir, "job log directory (empty disables job logs)")
 	fs.BoolVar(&cfg.EnergyMonitor, "energy-monitor", cfg.EnergyMonitor, "sample Intel RAPL energy; startup fails if unavailable")
 	fs.IntVar(&cfg.EnergySampleMs, "energy-sample-ms", cfg.EnergySampleMs, "energy sampling interval in ms")
+	pprofAddr := fs.String("pprof", "", "serve Go profiles at http://ADDR/debug/pprof/, e.g. 127.0.0.1:6060 (empty = off)")
 	t := &cfg.Tuning
 	fs.Uint32Var(&t.Concurrency, "concurrency", t.Concurrency, "default files in flight per job")
 	fs.Uint32Var(&t.Parallelism, "parallelism", t.Parallelism, "default streams per file")
@@ -69,7 +73,6 @@ func run(args []string) error {
 	fs.Uint32Var(&t.UDPBatchPackets, "udp-batch-packets", t.UDPBatchPackets, "UDP packets per sendmmsg/recvmmsg")
 	fs.Uint32Var(&t.UDPAckEveryPackets, "udp-ack-every-packets", t.UDPAckEveryPackets, "default UDP ACK every N packets")
 	fs.Uint32Var(&t.UDPAckEveryMs, "udp-ack-every-ms", t.UDPAckEveryMs, "default UDP ACK interval in ms")
-	fs.Uint64Var(&t.UDPWriteFlushBytes, "udp-write-flush-bytes", t.UDPWriteFlushBytes, "default UDP receive write coalescing")
 	fs.Uint64Var(&t.UDPSocketRead, "udp-read-buffer", t.UDPSocketRead, "UDP socket receive buffer bytes")
 	fs.Uint64Var(&t.UDPSocketWrite, "udp-write-buffer", t.UDPSocketWrite, "UDP socket send buffer bytes")
 	if err := fs.Parse(args); err != nil {
@@ -92,6 +95,11 @@ func run(args []string) error {
 		}
 		slog.Info("energy monitor on", "domains", len(monitor.Domains()), "sample_ms", cfg.EnergySampleMs)
 	}
+	if *pprofAddr != "" {
+		if err := servePprof(*pprofAddr); err != nil {
+			return fmt.Errorf("--pprof: %w", err)
+		}
+	}
 	srv, err := server.New(cfg, monitor)
 	if err != nil {
 		return err
@@ -99,4 +107,24 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return srv.Run(ctx)
+}
+
+// servePprof serves runtime profiles, e.g.
+//
+//	curl -o cpu.prof 'http://127.0.0.1:6060/debug/pprof/profile?seconds=20'
+//	go tool pprof -top groverd cpu.prof
+func servePprof(addr string) error {
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index) // also heap, allocs, goroutine, ...
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	slog.Info("serving profiles", "addr", lis.Addr().String())
+	go func() { _ = http.Serve(lis, mux) }() //nolint:gosec // loopback debugging only
+	return nil
 }

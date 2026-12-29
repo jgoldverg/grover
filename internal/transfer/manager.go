@@ -135,8 +135,8 @@ func (m *Manager) StartJob(ctx context.Context, req *pb.StartJobRequest) (*pb.Jo
 		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	dest := strings.TrimSpace(req.GetDestination())
-	if !filepath.IsAbs(dest) {
-		return nil, fmt.Errorf("%w: destination %q must be an absolute directory", ErrInvalid, dest)
+	if !filepath.IsAbs(dest) && !IsDiscard(dest) {
+		return nil, fmt.Errorf("%w: destination %q must be an absolute directory or %s", ErrInvalid, dest, Discard)
 	}
 	plans, err := PlanSources(ctx, req.GetSources())
 	if err != nil {
@@ -147,7 +147,10 @@ func (m *Manager) StartJob(ctx context.Context, req *pb.StartJobRequest) (*pb.Jo
 		id = "job-" + time.Now().UTC().Format("20060102-150405") + "-" + uuid.NewString()[:8]
 	}
 	j := newJob(id, plans, m.opts.Tuning.Merge(reqTuning))
-	j.destination = filepath.Clean(dest)
+	j.destination = dest
+	if !IsDiscard(dest) {
+		j.destination = filepath.Clean(dest)
+	}
 
 	m.mu.Lock()
 	if _, exists := m.jobs[id]; exists {

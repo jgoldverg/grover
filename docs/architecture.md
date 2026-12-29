@@ -83,8 +83,10 @@ sessions. The next transfer opens new ones.
      destination after `fsync`. Broken connections are retried on a fresh one.
      Errors the destination reports are not retried.
    - **udp** (`udp_send.go`) – START → READY handshake on a control socket,
-     one `udpdataplane` stream per range, then START until DONE (the file is
-     synced).
+     then up to `parallelism` `udpdataplane` streams that take chunks of the
+     file (a quarter of a stream's share, 1–64 MiB) from a list they share, so
+     a fast stream sends more and none idles while a slow one finishes; then
+     START until DONE (the file is synced).
 4. Release resources, then publish the terminal state. A client that sees
    DONE can immediately start the next job on the session.
 
@@ -108,9 +110,15 @@ The destination directory travels with each range, so one prepared session can
 serve any destination path. The token gates every connection, so an
 unauthenticated peer cannot write files.
 
-**UDP.** Each destination endpoint is one socket with one dispatcher goroutine
-(`udp_recv.go`). It routes datagrams by session key to per-file receivers, so
-many files can be in flight. Control packets (`"GRVRUDP2" kind key …`) are
+**UDP.** Each destination endpoint is one data port. On Linux with a port
+range it is 8 sockets bound to that port with `SO_REUSEPORT`, so the kernel
+spreads sender streams across them; elsewhere it is one socket. Each socket has
+its own reader goroutine (`udp_recv.go`), which reads into pooled buffers and
+routes each datagram, without copying it, by session key and stream id to a
+per-stream queue drained by its own goroutine, so a file's streams use separate cores and many files can be in
+flight. On Linux and macOS the streams write the file through a shared mapping
+of the whole file (`mmap_unix.go`), so they neither
+make a syscall per packet nor take turns on the file's write lock. Control packets (`"GRVRUDP2" kind key …`) are
 START (token, size, stream ids, receiver tuning, destination, path), READY,
 DONE, and ERROR. A repeated START is answered with the session's current state,
 so lost control packets only cost a resend interval. Data and status packets
@@ -134,7 +142,7 @@ Each file answers one question; start with `send.go`.
 | `transport.go` | Sockets |
 
 Around it, `transfer/udp_send.go` starts and finishes a file, and
-`transfer/udp_recv.go` reads the socket and queues packets per file.
+`transfer/udp_recv.go` reads the socket and queues packets per stream.
 
 - **Sender.**
   - RTT is sampled from the newest never-retransmitted packet per ACK (Karn's rule).
@@ -151,15 +159,8 @@ Known problems, and where they are:
 
 - `receive.go` `handle`: `gap` compares with the cumulative ACK, so one hole makes
   every later packet send an ACK.
-- `writer.go` `merge`: copies the whole segment for every packet.
-- `send.go` `readAck`: polling sets a deadline that has already passed, so it
-  never reads anything.
-- `window.go`: `fixed` never grows. `bbr` has no pacing, startup, or upper bound.
 - `recovery.go`: packets skipped for being sent recently still use up
-  `maxResendPerAck`. Finding holes is packets × ranges.
-- `send.go` `onAck` / `unacked.go`: every ACK walks the whole window.
-- `udp_recv.go`: each packet is allocated and copied twice, and one goroutine
-  handles all streams of a file.
+  `maxResendPerAck`.
 
 ## Observability
 

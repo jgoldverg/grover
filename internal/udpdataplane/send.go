@@ -24,9 +24,8 @@ type SendConfig struct {
 	Transport     Transport
 	SessionKey    uint32
 	StreamID      uint32
-	BaseOffset    uint64 // where the stream starts in the file
 	MTU           int
-	FlowControl   string // "fixed" or "bbr"; see newWindow
+	FlowControl   string // "fixed" or "bbr"; see newController
 	WindowPackets int
 	BatchPackets  int
 	// FeedbackTimeout fails the stream after this long without an ACK.
@@ -39,26 +38,65 @@ type SendConfig struct {
 type sender struct {
 	cfg         SendConfig
 	payloadSize int
-	window      window
+	window      controller
 	unacked     unacked
 
 	seq       uint32
-	offset    uint64
+	sent      uint64 // payload bytes, over all chunks
+	chunks    ChunkSource
+	chunk     io.Reader    // the chunk being sent; nil between chunks
+	next      uint64       // file offset of chunk's next byte
 	batch     []sentPacket // encoded, not yet written to the socket
+	packets   [][]byte     // reused by flush
 	batchSize int64        // payload bytes in batch
 	sincePoll int          // packets since the last look for ACKs
+	pacer     pacer
 
 	ackBuf       []byte
 	ack          udpwire.StatusPacket
 	lastFeedback time.Time // last ACK, or the first send
 	srtt         time.Duration
 
-	flightGauge, windowGauge int64 // last reported to the collector
+	delivered   int64     // payload bytes acknowledged so far
+	deliveredAt time.Time // when delivered last changed, or the first send
+	firstSentAt time.Time // when the newest acknowledged packet was sent
+	lost        int64     // payload bytes found lost so far
+	appLimited  bool      // the source is exhausted
+
+	flightGauge, windowGauge, pacingGauge int64 // last reported to the collector
 }
 
-// Send transmits src as one stream and returns once every packet has been
-// acknowledged.
-func Send(ctx context.Context, cfg SendConfig, src io.Reader) (uint64, error) {
+// ChunkSource hands a stream the parts of a file to send, one at a time. A
+// file's streams share one, so a fast stream takes more chunks and none sits
+// idle while another finishes. Packets carry their file offset, so chunks
+// may come in any order; a stream's sequence numbers continue across them.
+type ChunkSource interface {
+	// Next returns the next chunk's file offset and its bytes, or io.EOF.
+	Next() (offset uint64, r io.Reader, err error)
+}
+
+// OneChunk is a ChunkSource of a single chunk: r, starting at offset.
+func OneChunk(offset uint64, r io.Reader) ChunkSource {
+	return &oneChunk{offset: offset, r: r}
+}
+
+type oneChunk struct {
+	offset uint64
+	r      io.Reader
+	taken  bool
+}
+
+func (c *oneChunk) Next() (uint64, io.Reader, error) {
+	if c.taken {
+		return 0, nil, io.EOF
+	}
+	c.taken = true
+	return c.offset, c.r, nil
+}
+
+// Send transmits chunks as one stream and returns the payload bytes sent once
+// every packet has been acknowledged.
+func Send(ctx context.Context, cfg SendConfig, chunks ChunkSource) (uint64, error) {
 	if cfg.Transport == nil {
 		return 0, errors.New("transport is required")
 	}
@@ -68,6 +106,7 @@ func Send(ctx context.Context, cfg SendConfig, src io.Reader) (uint64, error) {
 	if cfg.MTU <= 0 {
 		cfg.MTU = defaultMTU
 	}
+	cfg.MTU = min(cfg.MTU, udpwire.MaxDatagram) // packets live in pooled buffers
 	if cfg.WindowPackets <= 0 {
 		cfg.WindowPackets = defaultWindowPackets
 	}
@@ -79,21 +118,21 @@ func Send(ctx context.Context, cfg SendConfig, src io.Reader) (uint64, error) {
 	}
 	payloadSize := max(cfg.MTU-udpwire.DataHeaderLen-4, 256)
 	s := &sender{
-		cfg: cfg, payloadSize: payloadSize, window: newWindow(cfg, payloadSize),
+		cfg: cfg, payloadSize: payloadSize, window: newController(cfg, payloadSize), chunks: chunks,
 		ackBuf: make([]byte, udpwire.StatusHeaderLen+udpwire.MaxSackRanges*udpwire.SackBlockLen),
 	}
 	defer cfg.Transport.SetWriteDeadline(time.Time{}) //nolint:errcheck
 	defer s.report(0, 0)
-	err := s.run(ctx, src)
-	return s.offset, err
+	err := s.run(ctx)
+	return s.sent, err
 }
 
-func (s *sender) run(ctx context.Context, src io.Reader) error {
+func (s *sender) run(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if s.window.full(s.unacked.len()+len(s.batch), s.unacked.bytes+s.batchSize) {
+		if s.window.full(s.unacked.inflight() + s.batchSize) {
 			if err := s.flush(ctx); err != nil {
 				return err
 			}
@@ -102,22 +141,22 @@ func (s *sender) run(ctx context.Context, src io.Reader) error {
 			}
 			continue
 		}
-		n, readErr := s.queueNext(src)
-		if n > 0 && s.shouldPoll() {
-			s.sincePoll = 0
+		_, readErr := s.queueNext()
+		if len(s.batch) >= s.batchLimit() {
 			if err := s.flush(ctx); err != nil {
 				return err
 			}
-			if err := s.readAcks(ctx, poll); err != nil {
-				return err
-			}
-		}
-		if len(s.batch) >= s.cfg.BatchPackets {
-			if err := s.flush(ctx); err != nil {
-				return err
+			// Look for ACKs between batches, never flushing early to do so: a
+			// full window is handled above, by waiting for one.
+			if s.shouldPoll() {
+				s.sincePoll = 0
+				if err := s.readAcks(ctx, poll); err != nil {
+					return err
+				}
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
+			s.appLimited = true
 			break
 		}
 		if readErr != nil {
@@ -131,30 +170,60 @@ func (s *sender) run(ctx context.Context, src io.Reader) error {
 }
 
 // queueNext reads one payload, encodes it, and adds it to the batch. Like
-// io.Reader it may return both bytes and an error.
-func (s *sender) queueNext(src io.Reader) (int, error) {
-	buf := make([]byte, udpwire.DataHeaderLen+s.payloadSize+4)
-	start := time.Now()
-	n, readErr := src.Read(buf[udpwire.DataHeaderLen : udpwire.DataHeaderLen+s.payloadSize])
-	s.cfg.Collector.Spent(metrics.Source, time.Since(start))
-	if n > 0 {
-		s.seq++
-		size, err := udpwire.EncodeDataPacketInPlace(buf, s.cfg.SessionKey, s.cfg.StreamID, s.seq, s.cfg.BaseOffset+s.offset, n)
+// io.Reader it may return both bytes and an error; io.EOF means no chunks
+// are left. A packet never spans two chunks.
+//
+// The packet is read and encoded in a pooled buffer, which stays with it
+// until it is acknowledged (unacked.ack returns it).
+func (s *sender) queueNext() (int, error) {
+	for s.chunk == nil {
+		offset, r, err := s.chunks.Next()
 		if err != nil {
-			return 0, fmt.Errorf("encode data packet: %w", err)
+			return 0, err
 		}
-		s.offset += uint64(n)
-		s.batch = append(s.batch, sentPacket{seq: s.seq, payload: n, data: buf[:size]})
-		s.batchSize += int64(n)
-		s.sincePoll++
+		s.chunk, s.next = r, offset
 	}
+	owned := GetBuffer()
+	buf := *owned
+	start := time.Now()
+	n, readErr := s.chunk.Read(buf[udpwire.DataHeaderLen : udpwire.DataHeaderLen+s.payloadSize])
+	s.cfg.Collector.Spent(metrics.Source, time.Since(start))
+	if errors.Is(readErr, io.EOF) {
+		s.chunk, readErr = nil, nil // the next call takes the next chunk
+	}
+	if n <= 0 {
+		PutBuffer(owned)
+		return n, readErr
+	}
+	s.seq++
+	size, err := udpwire.EncodeDataPacketInPlace(buf, s.cfg.SessionKey, s.cfg.StreamID, s.seq, s.next, n)
+	if err != nil {
+		PutBuffer(owned)
+		return 0, fmt.Errorf("encode data packet: %w", err)
+	}
+	s.next += uint64(n)
+	s.sent += uint64(n)
+	s.batch = append(s.batch, sentPacket{seq: s.seq, payload: n, data: buf[:size], buf: owned})
+	s.batchSize += int64(n)
+	s.sincePoll++
 	return n, readErr
 }
 
-// shouldPoll looks for ACKs every so often, and constantly near a full window.
+// shouldPoll looks for ACKs every ackPollEvery packets. Each poll is a
+// syscall that drains every ACK waiting (about two by then, at one per 32
+// packets), so polling more often mostly finds nothing.
 func (s *sender) shouldPoll() bool {
-	inflight := s.unacked.len()
-	return inflight > 0 && (s.sincePoll >= ackPollEvery || inflight >= s.cfg.WindowPackets-2*ackPollEvery)
+	return s.unacked.len() > 0 && s.sincePoll >= ackPollEvery
+}
+
+// pacedBatch caps batches when pacing, so packets leave in small, even bursts.
+const pacedBatch = 16
+
+func (s *sender) batchLimit() int {
+	if s.window.pacingRate() > 0 {
+		return min(s.cfg.BatchPackets, pacedBatch)
+	}
+	return s.cfg.BatchPackets
 }
 
 // flush writes the batch to the socket. Its packets are then in flight.
@@ -162,22 +231,30 @@ func (s *sender) flush(ctx context.Context) error {
 	if len(s.batch) == 0 {
 		return nil
 	}
-	start := time.Now()
-	defer func() { s.cfg.Collector.Spent(metrics.Send, time.Since(start)) }()
-	packets := make([][]byte, len(s.batch))
-	for i := range s.batch {
-		packets[i] = s.batch[i].data
+	paceStart := time.Now()
+	if err := s.pacer.wait(ctx, int(s.batchSize), s.window.pacingRate()); err != nil {
+		return err
 	}
-	if err := writePackets(ctx, s.cfg.Transport, packets); err != nil {
+	start := time.Now()
+	s.cfg.Collector.Spent(metrics.Pacing, start.Sub(paceStart))
+	defer func() { s.cfg.Collector.Spent(metrics.Send, time.Since(start)) }()
+	s.packets = s.packets[:0]
+	for i := range s.batch {
+		s.packets = append(s.packets, s.batch[i].data)
+	}
+	err := writePackets(ctx, s.cfg.Transport, s.packets)
+	clear(s.packets) // the buffers belong to unacked from here
+	if err != nil {
 		return err
 	}
 	now := time.Now()
 	if s.lastFeedback.IsZero() {
-		s.lastFeedback = now
+		s.lastFeedback, s.deliveredAt, s.firstSentAt = now, now, now
 	}
 	for _, p := range s.batch {
 		p.sentAt = now
 		s.unacked.add(p)
+		s.stamp(&s.unacked.packets[s.unacked.len()-1])
 		s.cfg.Collector.ObservePacketSend()
 		s.cfg.Collector.ObserveSend(p.payload, false)
 	}
@@ -218,7 +295,7 @@ func (s *sender) readAcks(ctx context.Context, mode ackMode) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ok, err := s.readAck(time.Now().Add(timeout))
+		ok, err := s.readAck(time.Now().Add(timeout), mode == poll)
 		if isTimeout(err) {
 			if mode == poll {
 				return nil
@@ -249,13 +326,24 @@ func (s *sender) readAcks(ctx context.Context, mode ackMode) error {
 	return nil
 }
 
+// packetPoller is a Transport that can take a waiting datagram without
+// blocking. Polling needs it: a read deadline of "now" never reads.
+type packetPoller interface {
+	PollPacket(buf []byte) (int, error) // timeout error when nothing waits
+}
+
 // readAck reads one datagram into s.ack; ok is false if it is not an ACK for
-// this stream.
-func (s *sender) readAck(deadline time.Time) (ok bool, err error) {
-	if err := s.cfg.Transport.SetReadDeadline(deadline); err != nil {
-		return false, err
+// this stream. When polling, it only takes one that is already waiting.
+func (s *sender) readAck(deadline time.Time, polling bool) (ok bool, err error) {
+	var n int
+	if p, can := s.cfg.Transport.(packetPoller); polling && can {
+		n, err = p.PollPacket(s.ackBuf)
+	} else {
+		if err := s.cfg.Transport.SetReadDeadline(deadline); err != nil {
+			return false, err
+		}
+		n, _, err = s.cfg.Transport.ReadPacket(s.ackBuf)
 	}
-	n, _, err := s.cfg.Transport.ReadPacket(s.ackBuf)
 	if err != nil {
 		return false, err
 	}
@@ -269,26 +357,63 @@ func (s *sender) readAck(deadline time.Time) (ok bool, err error) {
 // onAck applies s.ack and returns the payload bytes it newly acknowledges.
 func (s *sender) onAck(at time.Time) int {
 	s.lastFeedback = at
-	bytes := s.unacked.ack(&s.ack, at, func(payload int, rtt time.Duration) {
-		if rtt > 0 {
-			s.cfg.Collector.ObserveAck(rtt)
+	bytes, newest, ok, lost := s.unacked.ack(&s.ack)
+	if bytes > 0 {
+		s.delivered += int64(bytes)
+		s.deliveredAt = at
+	}
+	for _, p := range lost {
+		s.lost += int64(p.payload)
+		s.window.onLoss(lossSample{size: p.payload, txInFlight: p.txInFlight, lost: s.lost - p.lost,
+			appLimited: p.appLimited, delivered: s.delivered})
+	}
+	if bytes == 0 {
+		return 0
+	}
+	sample := ackSample{at: at, acked: bytes, inflight: s.unacked.inflight(), delivered: s.delivered,
+		recovering: s.unacked.lost > 0}
+	if ok {
+		sample.priorDelivered = newest.delivered
+		sample.txInFlight, sample.lost, sample.appLimited = newest.txInFlight, s.lost-newest.lost, newest.appLimited
+		if !newest.resent {
+			sample.rtt = max(at.Sub(newest.sentAt), 0)
+			s.cfg.Collector.ObserveAck(sample.rtt)
 			if s.srtt == 0 {
-				s.srtt = rtt
+				s.srtt = sample.rtt
 			} else {
-				s.srtt = (7*s.srtt + rtt) / 8
+				s.srtt = (7*s.srtt + sample.rtt) / 8
 			}
 		}
-		s.window.onAck(payload, rtt)
-	})
+		// Bytes cannot arrive faster than they were sent, so the interval is
+		// the longer of the send and the acknowledgement spans.
+		if dt := max(at.Sub(newest.deliveredAt), newest.sentAt.Sub(newest.firstSentAt)); dt > 0 {
+			sample.rate = float64(s.delivered-newest.delivered) / dt.Seconds()
+			sample.interval = dt
+		}
+		s.firstSentAt = newest.sentAt
+	}
+	s.window.onAck(sample)
 	s.cfg.Collector.ObserveConfirmed(bytes)
-	if bytes > 0 && s.cfg.OnConfirmed != nil {
+	if s.cfg.OnConfirmed != nil {
 		s.cfg.OnConfirmed(bytes)
 	}
 	return bytes
+}
+
+// stamp records the sender's state on a packet as it is sent or resent.
+func (s *sender) stamp(p *sentPacket) {
+	p.delivered, p.deliveredAt, p.firstSentAt = s.delivered, s.deliveredAt, s.firstSentAt
+	p.txInFlight, p.lost, p.appLimited = s.unacked.inflight(), s.lost, s.appLimited
 }
 
 // report updates the job's gauges, which sum over streams, by what changed.
 func (s *sender) report(flight, window int64) {
 	s.cfg.Collector.AddFlight(flight-s.flightGauge, window-s.windowGauge)
 	s.flightGauge, s.windowGauge = flight, window
+	pacing := int64(0)
+	if window > 0 { // report(0, 0) when the stream ends
+		pacing = int64(s.window.pacingRate())
+	}
+	s.cfg.Collector.AddPacing(pacing - s.pacingGauge)
+	s.pacingGauge = pacing
 }

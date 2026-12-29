@@ -364,7 +364,7 @@ func historySnapshots(a *app) *cobra.Command {
 			if h.dest {
 				fmt.Fprintln(t, "TIME\tRECEIVED\tCURRENT\tPACKETS\tDUPLICATE\tGAPS\tQUEUE\tDROPPED\tLIMITED BY")
 			} else {
-				fmt.Fprintln(t, "TIME\tBYTES\tCURRENT\tRTT MS\tIN FLIGHT\tWINDOW\tRESENT\tLIMITED BY")
+				fmt.Fprintln(t, "TIME\tBYTES\tCURRENT\tRTT MS\tIN FLIGHT\tWINDOW\tPACING AT\tRESENT\tLIMITED BY")
 			}
 			var prev ends
 			for _, j := range list.GetJobs() {
@@ -381,9 +381,13 @@ func historySnapshots(a *app) *cobra.Command {
 					continue
 				}
 				m := j.GetSend()
-				fmt.Fprintf(t, "%s\t%s\t%s\t%.1f\t%s\t%s\t%d\t%s\n", formatTime(j.SampledAtUnixNano), formatBytes(j.BytesDone),
+				pacing := "-"
+				if m.GetPacingRateBps() > 0 {
+					pacing = formatRate(m.GetPacingRateBps())
+				}
+				fmt.Fprintf(t, "%s\t%s\t%s\t%.1f\t%s\t%s\t%s\t%d\t%s\n", formatTime(j.SampledAtUnixNano), formatBytes(j.BytesDone),
 					formatRate(j.CurrentBps), m.GetRttLastMs(), formatBytes(m.GetInflightBytes()), formatBytes(m.GetWindowBytes()),
-					m.GetRetransmitsGap()+m.GetRetransmitsTimeout()+m.GetTcpRetransmits(), limit)
+					pacing, m.GetRetransmitsGap()+m.GetRetransmitsTimeout()+m.GetTcpRetransmits(), limit)
 			}
 			return t.Flush()
 		},

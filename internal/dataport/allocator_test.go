@@ -67,3 +67,57 @@ func TestInvalidRange(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+// A shared UDP lease is several sockets on one port where the kernel spreads
+// flows across them (Linux, with a port range), and one socket otherwise.
+func TestSharedUDPLease(t *testing.T) {
+	ranged, err := New(Options{BindHost: "127.0.0.1", MinPort: 39100, MaxPort: 39120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := ranged.AllocateUDPShared(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 1
+	if reusePortSpreads {
+		want = 4
+	}
+	if len(l.Readers) != want || l.UDP != l.Readers[0] {
+		t.Fatalf("got %d sockets, want %d", len(l.Readers), want)
+	}
+	for _, c := range l.Readers {
+		if c.LocalAddr().(*net.UDPAddr).Port != l.Port {
+			t.Fatalf("socket on %v, lease port %d", c.LocalAddr(), l.Port)
+		}
+	}
+	// The port is groverd's until released, and every socket closes with it.
+	next, err := ranged.AllocateUDPShared(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Port == l.Port {
+		t.Fatal("a leased port was handed out again")
+	}
+	_ = next.Close()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range l.Readers {
+		if _, err := c.WriteToUDP([]byte("x"), c.LocalAddr().(*net.UDPAddr)); err == nil {
+			t.Fatal("a socket outlived its lease")
+		}
+	}
+
+	// Without a range the OS picks the port, which reuse-port could share
+	// with another group, so it is one socket.
+	ephemeral, _ := New(Options{BindHost: "127.0.0.1"})
+	e, err := ephemeral.AllocateUDPShared(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if len(e.Readers) != 1 {
+		t.Fatalf("ephemeral port got %d sockets", len(e.Readers))
+	}
+}

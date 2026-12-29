@@ -10,7 +10,6 @@ import (
 type tuningFlags struct {
 	concurrency, parallelism       uint32
 	chunk, socketRead, socketWrite string
-	writeFlush                     string
 	mtu, window, batch             uint32
 	ackPackets, ackMs              uint32
 	flow                           string
@@ -27,7 +26,6 @@ func (f *tuningFlags) register(fs *pflag.FlagSet) {
 	fs.Uint32Var(&f.ackMs, "udp-ack-ms", 0, "UDP receiver ACK interval in ms")
 	fs.StringVar(&f.socketRead, "udp-socket-read", "", "UDP sender socket receive buffer, e.g. 8MiB")
 	fs.StringVar(&f.socketWrite, "udp-socket-write", "", "UDP sender socket send buffer, e.g. 8MiB")
-	fs.StringVar(&f.writeFlush, "udp-write-flush", "", "UDP receiver write coalescing size, e.g. 1MiB")
 	fs.StringVar(&f.flow, "udp-flow", "", "UDP flow control: fixed|bbr")
 }
 
@@ -42,7 +40,7 @@ func (f *tuningFlags) tuning() (tuning.Tuning, error) {
 	for _, s := range []struct {
 		raw string
 		dst *uint64
-	}{{f.chunk, &t.ChunkSizeBytes}, {f.socketRead, &t.UDPSocketRead}, {f.socketWrite, &t.UDPSocketWrite}, {f.writeFlush, &t.UDPWriteFlushBytes}} {
+	}{{f.chunk, &t.ChunkSizeBytes}, {f.socketRead, &t.UDPSocketRead}, {f.socketWrite, &t.UDPSocketWrite}} {
 		if *s.dst, err = parseSize(s.raw); err != nil {
 			return t, err
 		}

@@ -389,8 +389,7 @@ type Tuning struct {
 	UdpAckEveryMs       uint32                 `protobuf:"varint,8,opt,name=udp_ack_every_ms,json=udpAckEveryMs,proto3" json:"udp_ack_every_ms,omitempty"`
 	UdpSocketReadBytes  uint64                 `protobuf:"varint,9,opt,name=udp_socket_read_bytes,json=udpSocketReadBytes,proto3" json:"udp_socket_read_bytes,omitempty"`
 	UdpSocketWriteBytes uint64                 `protobuf:"varint,10,opt,name=udp_socket_write_bytes,json=udpSocketWriteBytes,proto3" json:"udp_socket_write_bytes,omitempty"`
-	UdpWriteFlushBytes  uint64                 `protobuf:"varint,11,opt,name=udp_write_flush_bytes,json=udpWriteFlushBytes,proto3" json:"udp_write_flush_bytes,omitempty"` // receive-side write coalescing
-	UdpFlowControl      string                 `protobuf:"bytes,12,opt,name=udp_flow_control,json=udpFlowControl,proto3" json:"udp_flow_control,omitempty"`                // fixed | bbr
+	UdpFlowControl      string                 `protobuf:"bytes,12,opt,name=udp_flow_control,json=udpFlowControl,proto3" json:"udp_flow_control,omitempty"` // fixed | bbr
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -491,13 +490,6 @@ func (x *Tuning) GetUdpSocketReadBytes() uint64 {
 func (x *Tuning) GetUdpSocketWriteBytes() uint64 {
 	if x != nil {
 		return x.UdpSocketWriteBytes
-	}
-	return 0
-}
-
-func (x *Tuning) GetUdpWriteFlushBytes() uint64 {
-	if x != nil {
-		return x.UdpWriteFlushBytes
 	}
 	return 0
 }
@@ -1836,14 +1828,16 @@ func (x *EndpointRef) GetEndpointId() string {
 }
 
 type StreamState struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	StreamId      uint32                 `protobuf:"varint,1,opt,name=stream_id,json=streamId,proto3" json:"stream_id,omitempty"`
-	Offset        uint64                 `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
-	Size          uint64                 `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
-	BytesDone     uint64                 `protobuf:"varint,4,opt,name=bytes_done,json=bytesDone,proto3" json:"bytes_done,omitempty"`
-	State         RuntimeState           `protobuf:"varint,5,opt,name=state,proto3,enum=grover.v1.RuntimeState" json:"state,omitempty"`
-	CurrentBps    float64                `protobuf:"fixed64,6,opt,name=current_bps,json=currentBps,proto3" json:"current_bps,omitempty"`
-	Error         string                 `protobuf:"bytes,7,opt,name=error,proto3" json:"error,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	StreamId uint32                 `protobuf:"varint,1,opt,name=stream_id,json=streamId,proto3" json:"stream_id,omitempty"`
+	// The stream's byte range (TCP). UDP streams take chunks of the file as they
+	// go, so they have no fixed range: offset and size are 0.
+	Offset        uint64       `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
+	Size          uint64       `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	BytesDone     uint64       `protobuf:"varint,4,opt,name=bytes_done,json=bytesDone,proto3" json:"bytes_done,omitempty"`
+	State         RuntimeState `protobuf:"varint,5,opt,name=state,proto3,enum=grover.v1.RuntimeState" json:"state,omitempty"`
+	CurrentBps    float64      `protobuf:"fixed64,6,opt,name=current_bps,json=currentBps,proto3" json:"current_bps,omitempty"`
+	Error         string       `protobuf:"bytes,7,opt,name=error,proto3" json:"error,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2025,7 +2019,7 @@ type SendMetrics struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	SourceSeconds  float64                `protobuf:"fixed64,1,opt,name=source_seconds,json=sourceSeconds,proto3" json:"source_seconds,omitempty"`    // reading the source
 	SendSeconds    float64                `protobuf:"fixed64,2,opt,name=send_seconds,json=sendSeconds,proto3" json:"send_seconds,omitempty"`          // in socket writes (TCP: blocked on the network)
-	WindowSeconds  float64                `protobuf:"fixed64,3,opt,name=window_seconds,json=windowSeconds,proto3" json:"window_seconds,omitempty"`    // UDP: window full, waiting for ACKs
+	WindowSeconds  float64                `protobuf:"fixed64,3,opt,name=window_seconds,json=windowSeconds,proto3" json:"window_seconds,omitempty"`    // UDP: in-flight data at the window, waiting for ACKs
 	ConfirmSeconds float64                `protobuf:"fixed64,4,opt,name=confirm_seconds,json=confirmSeconds,proto3" json:"confirm_seconds,omitempty"` // waiting for the receiver to confirm
 	BytesConfirmed uint64                 `protobuf:"varint,5,opt,name=bytes_confirmed,json=bytesConfirmed,proto3" json:"bytes_confirmed,omitempty"`  // acknowledged by the receiver
 	InflightBytes  uint64                 `protobuf:"varint,6,opt,name=inflight_bytes,json=inflightBytes,proto3" json:"inflight_bytes,omitempty"`
@@ -2046,8 +2040,12 @@ type SendMetrics struct {
 	TcpRwndLimitedSeconds   float64 `protobuf:"fixed64,19,opt,name=tcp_rwnd_limited_seconds,json=tcpRwndLimitedSeconds,proto3" json:"tcp_rwnd_limited_seconds,omitempty"`       // receiver was not reading
 	TcpSndbufLimitedSeconds float64 `protobuf:"fixed64,20,opt,name=tcp_sndbuf_limited_seconds,json=tcpSndbufLimitedSeconds,proto3" json:"tcp_sndbuf_limited_seconds,omitempty"` // send buffer too small
 	TcpDeliveryRateBps      float64 `protobuf:"fixed64,21,opt,name=tcp_delivery_rate_bps,json=tcpDeliveryRateBps,proto3" json:"tcp_delivery_rate_bps,omitempty"`                // bytes per second, summed
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// UDP pacing (flow bbr): time held back to keep to the pacing rate, and
+	// the rate now (bytes per second, summed; 0 when not pacing).
+	PacingSeconds float64 `protobuf:"fixed64,22,opt,name=pacing_seconds,json=pacingSeconds,proto3" json:"pacing_seconds,omitempty"`
+	PacingRateBps float64 `protobuf:"fixed64,23,opt,name=pacing_rate_bps,json=pacingRateBps,proto3" json:"pacing_rate_bps,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SendMetrics) Reset() {
@@ -2223,6 +2221,20 @@ func (x *SendMetrics) GetTcpSndbufLimitedSeconds() float64 {
 func (x *SendMetrics) GetTcpDeliveryRateBps() float64 {
 	if x != nil {
 		return x.TcpDeliveryRateBps
+	}
+	return 0
+}
+
+func (x *SendMetrics) GetPacingSeconds() float64 {
+	if x != nil {
+		return x.PacingSeconds
+	}
+	return 0
+}
+
+func (x *SendMetrics) GetPacingRateBps() float64 {
+	if x != nil {
+		return x.PacingRateBps
 	}
 	return 0
 }
@@ -3800,7 +3812,7 @@ const file_grover_proto_rawDesc = "" +
 	"\x05Empty\"6\n" +
 	"\fDataEndpoint\x12\x12\n" +
 	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
-	"\x04port\x18\x02 \x01(\rR\x04port\"\x8a\x04\n" +
+	"\x04port\x18\x02 \x01(\rR\x04port\"\xd7\x03\n" +
 	"\x06Tuning\x12 \n" +
 	"\vconcurrency\x18\x01 \x01(\rR\vconcurrency\x12 \n" +
 	"\vparallelism\x18\x02 \x01(\rR\vparallelism\x12(\n" +
@@ -3812,8 +3824,7 @@ const file_grover_proto_rawDesc = "" +
 	"\x10udp_ack_every_ms\x18\b \x01(\rR\rudpAckEveryMs\x121\n" +
 	"\x15udp_socket_read_bytes\x18\t \x01(\x04R\x12udpSocketReadBytes\x123\n" +
 	"\x16udp_socket_write_bytes\x18\n" +
-	" \x01(\x04R\x13udpSocketWriteBytes\x121\n" +
-	"\x15udp_write_flush_bytes\x18\v \x01(\x04R\x12udpWriteFlushBytes\x12(\n" +
+	" \x01(\x04R\x13udpSocketWriteBytes\x12(\n" +
 	"\x10udp_flow_control\x18\f \x01(\tR\x0eudpFlowControl\"\xc1\x01\n" +
 	"\x05Stats\x12\x19\n" +
 	"\bbytes_in\x18\x01 \x01(\x04R\abytesIn\x12\x1b\n" +
@@ -3948,7 +3959,7 @@ const file_grover_proto_rawDesc = "" +
 	"bytes_done\x18\x04 \x01(\x04R\tbytesDone\x12-\n" +
 	"\x05state\x18\x05 \x01(\x0e2\x17.grover.v1.RuntimeStateR\x05state\x12\x14\n" +
 	"\x05error\x18\x06 \x01(\tR\x05error\x120\n" +
-	"\astreams\x18\a \x03(\v2\x16.grover.v1.StreamStateR\astreams\"\xda\x06\n" +
+	"\astreams\x18\a \x03(\v2\x16.grover.v1.StreamStateR\astreams\"\xa9\a\n" +
 	"\vSendMetrics\x12%\n" +
 	"\x0esource_seconds\x18\x01 \x01(\x01R\rsourceSeconds\x12!\n" +
 	"\fsend_seconds\x18\x02 \x01(\x01R\vsendSeconds\x12%\n" +
@@ -3973,7 +3984,9 @@ const file_grover_proto_rawDesc = "" +
 	"\x10tcp_busy_seconds\x18\x12 \x01(\x01R\x0etcpBusySeconds\x127\n" +
 	"\x18tcp_rwnd_limited_seconds\x18\x13 \x01(\x01R\x15tcpRwndLimitedSeconds\x12;\n" +
 	"\x1atcp_sndbuf_limited_seconds\x18\x14 \x01(\x01R\x17tcpSndbufLimitedSeconds\x121\n" +
-	"\x15tcp_delivery_rate_bps\x18\x15 \x01(\x01R\x12tcpDeliveryRateBps\"\xde\x03\n" +
+	"\x15tcp_delivery_rate_bps\x18\x15 \x01(\x01R\x12tcpDeliveryRateBps\x12%\n" +
+	"\x0epacing_seconds\x18\x16 \x01(\x01R\rpacingSeconds\x12&\n" +
+	"\x0fpacing_rate_bps\x18\x17 \x01(\x01R\rpacingRateBps\"\xde\x03\n" +
 	"\x0eReceiveMetrics\x12!\n" +
 	"\fwait_seconds\x18\x01 \x01(\x01R\vwaitSeconds\x12'\n" +
 	"\x0fprocess_seconds\x18\x02 \x01(\x01R\x0eprocessSeconds\x12#\n" +

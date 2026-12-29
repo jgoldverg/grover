@@ -42,12 +42,17 @@ and closes it afterwards. If both locations are on the same node, the node
 copies locally.
 
 Ctrl-C detaches from a --route job (it keeps running; see "grover job watch")
-and aborts a one-off job.`,
+and aborts a one-off job.
+
+The destination discard:// receives everything and stores nothing, like
+/dev/null. With a synthetic:// source, the transfer measures the network and
+the protocol alone, comparable to iperf3.`,
 		Example: `  grover transfer uc:/data/run1 tacc:/scratch/in
   grover transfer --via dall uc:/data/run1 tacc:/scratch/in
   grover transfer --route uc-tacc -P 8 uc:/data/run1 tacc:/scratch/in
   grover transfer --route uc-tacc --protocol udp tacc:/scratch/out uc:/data/in
-  grover transfer uc:synthetic://10737418240/10g.bin tacc:/scratch/`,
+  grover transfer uc:synthetic://10737418240/10g.bin tacc:/scratch/
+  grover transfer --protocol udp -P 16 uc:synthetic://10737418240/10g.bin tacc:discard://`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error { return runTransfer(cmd, a, o, args) },
 	}

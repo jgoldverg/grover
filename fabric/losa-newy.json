@@ -1,9 +1,9 @@
 {
   "vm": {
-    "cores": 32,
-    "min_cores": 16,
-    "ram_gb": 128,
-    "min_ram_gb": 64,
+    "cores": 64,
+    "min_cores": 32,
+    "ram_gb": 256,
+    "min_ram_gb": 128,
     "disk_gb": 500,
     "image": "default_ubuntu_24",
     "nic_model": "NIC_Basic"

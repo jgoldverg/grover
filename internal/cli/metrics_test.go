@@ -22,9 +22,15 @@ func TestLimitedBy(t *testing.T) {
 		"receiver disk":    {ends{send(tcp, &pb.SendMetrics{SendSeconds: 1, ConfirmSeconds: 9}), recv(&pb.ReceiveMetrics{WaitSeconds: 1, WriteSeconds: 2, SyncSeconds: 7})}, "receiver disk"},
 		"udp window":       {ends{send(udp, &pb.SendMetrics{WindowSeconds: 9, SendSeconds: 1}), idle}, "UDP window"},
 		"source":           {ends{send(tcp, &pb.SendMetrics{SourceSeconds: 9, SendSeconds: 1}), idle}, "source"},
-		"tcp rwnd":         {ends{send(tcp, &pb.SendMetrics{SendSeconds: 9, TcpBusySeconds: 8, TcpRwndLimitedSeconds: 6}), nil}, "receiver not reading"},
-		"tcp network":      {ends{send(tcp, &pb.SendMetrics{SendSeconds: 9, TcpBusySeconds: 8}), idle}, "network"},
-		"balanced":         {ends{send(tcp, &pb.SendMetrics{SendSeconds: 4, SourceSeconds: 3, ConfirmSeconds: 3}), idle}, "no single cause"},
+		// BBR keeping to the rate it measured, with an idle receiver.
+		"udp pacing": {ends{send(udp, &pb.SendMetrics{PacingSeconds: 8, SendSeconds: 2}), idle}, "pacing"},
+		// Neither processing nor writing alone, but busy 80% of the time;
+		// the sender only paces at what the receiver takes.
+		"receiver busy": {ends{send(udp, &pb.SendMetrics{PacingSeconds: 8, SendSeconds: 2}),
+			recv(&pb.ReceiveMetrics{WaitSeconds: 2, ProcessSeconds: 4, WriteSeconds: 4})}, "receiver busy (80%"},
+		"tcp rwnd":    {ends{send(tcp, &pb.SendMetrics{SendSeconds: 9, TcpBusySeconds: 8, TcpRwndLimitedSeconds: 6}), nil}, "receiver not reading"},
+		"tcp network": {ends{send(tcp, &pb.SendMetrics{SendSeconds: 9, TcpBusySeconds: 8}), idle}, "network"},
+		"balanced":    {ends{send(tcp, &pb.SendMetrics{SendSeconds: 4, SourceSeconds: 3, ConfirmSeconds: 3}), idle}, "no single cause"},
 	} {
 		if got := tc.e.limitedBy(); !strings.Contains(got, tc.want) {
 			t.Errorf("%s: got %q, want %q", name, got, tc.want)

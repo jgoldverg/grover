@@ -14,7 +14,16 @@ const (
 	StatusHeaderLen      = 15
 	SackBlockLen         = 8 // two uint32 values
 	MaxSackRanges        = 255
+
+	// MaxDatagram is the largest datagram Grover sends: the payload of a
+	// 9000-byte jumbo frame (minus IPv4 and UDP headers). Larger datagrams
+	// would be fragmented by IP, and receive buffers are this size.
+	MaxDatagram = 8972
 )
+
+// castagnoli is CRC32C, which x86 (SSE4.2) and arm64 compute in hardware;
+// on x86 it is several times faster than the IEEE polynomial.
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
 type DataPacket struct {
 	SessionID uint32
@@ -22,7 +31,7 @@ type DataPacket struct {
 	Seq       uint32
 	Offset    uint64
 	Payload   []byte
-	Checksum  uint32 // CRC32 over payload
+	Checksum  uint32 // CRC32C (Castagnoli) over payload
 }
 
 func EncodeDataPacketInPlace(dst []byte, sessionID, streamID, seq uint32, offset uint64, payloadLen int) (int, error) {
@@ -37,7 +46,7 @@ func EncodeDataPacketInPlace(dst []byte, sessionID, streamID, seq uint32, offset
 	binary.BigEndian.PutUint32(dst[10:14], seq)
 	binary.BigEndian.PutUint64(dst[14:22], offset)
 	binary.BigEndian.PutUint32(dst[22:26], uint32(payloadLen))
-	sum := crc32.ChecksumIEEE(dst[26 : 26+payloadLen])
+	sum := crc32.Checksum(dst[26:26+payloadLen], castagnoli)
 	binary.BigEndian.PutUint32(dst[26+payloadLen:need], sum)
 	return need, nil
 }
@@ -60,7 +69,7 @@ func (p *DataPacket) Decode(src []byte) (int, error) {
 	}
 	payload := src[26 : 26+payloadLen]
 	checksum := binary.BigEndian.Uint32(src[26+payloadLen : needed])
-	if crc32.ChecksumIEEE(payload) != checksum {
+	if crc32.Checksum(payload, castagnoli) != checksum {
 		return 0, errors.New("checksum mismatch")
 	}
 	p.Payload = payload

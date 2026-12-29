@@ -26,6 +26,7 @@ type Counters struct {
 
 	confirmed         atomic.Uint64
 	inflight, window  atomic.Int64
+	pacingRate        atomic.Int64 // bytes per second, summed over streams
 	resentGap         atomic.Uint64
 	resentTimeout     atomic.Uint64
 	acksIn, ackInB    atomic.Uint64
@@ -42,6 +43,7 @@ const (
 	Source  Phase = iota // reading the source
 	Send                 // socket writes
 	Window               // window full, waiting for acknowledgements
+	Pacing               // held back to send at the pacing rate
 	Confirm              // waiting for the receiver to confirm
 	numPhases
 )
@@ -66,6 +68,13 @@ func (c *Counters) AddFlight(inflight, window int64) {
 	if c != nil {
 		c.inflight.Add(inflight)
 		c.window.Add(window)
+	}
+}
+
+// AddPacing changes the summed pacing rate (bytes per second) by delta.
+func (c *Counters) AddPacing(delta int64) {
+	if c != nil {
+		c.pacingRate.Add(delta)
 	}
 }
 
@@ -131,6 +140,7 @@ type Snapshot struct {
 	RTTMinMs, RTTMaxMs, RTTLastMs float64
 	Confirmed                     uint64
 	Inflight, Window              uint64
+	PacingRate                    uint64 // bytes per second; 0 when not pacing
 	ResentGap, ResentTimeout      uint64
 	AcksIn, AckInBytes            uint64
 	AcksOut, AckOutBytes          uint64
@@ -220,7 +230,8 @@ func (c *Counters) Snapshot() Snapshot {
 	return Snapshot{
 		RTTMinMs: rttMin, RTTMaxMs: rttMax, RTTLastMs: rttLast,
 		Confirmed: c.confirmed.Load(), Inflight: gauge(&c.inflight), Window: gauge(&c.window),
-		ResentGap: c.resentGap.Load(), ResentTimeout: c.resentTimeout.Load(),
+		PacingRate: gauge(&c.pacingRate),
+		ResentGap:  c.resentGap.Load(), ResentTimeout: c.resentTimeout.Load(),
 		AcksIn: c.acksIn.Load(), AckInBytes: c.ackInB.Load(),
 		AcksOut: c.acksOut.Load(), AckOutBytes: c.ackOutB.Load(),
 		Duplicates: c.dupes.Load(), OutOfOrder: c.outOfOrder.Load(), Gaps: gauge(&c.gaps),

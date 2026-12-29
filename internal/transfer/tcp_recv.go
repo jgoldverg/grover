@@ -95,7 +95,27 @@ func (r *receiver) receiveRange(src io.Reader, h wire.RangeHeader) (rangeErr, co
 }
 
 // openDestination opens (creating as needed) the destination file and sizes it.
-func openDestination(destination, rel string, size uint64) (*os.File, error) {
+// destFile is where a received file's bytes go: a file, or discardFile.
+type destFile interface {
+	io.WriterAt
+	Sync() error
+	Close() error
+}
+
+// discardFile takes writes and keeps nothing.
+type discardFile struct{}
+
+func (discardFile) WriteAt(p []byte, _ int64) (int, error) { return len(p), nil }
+func (discardFile) Sync() error                            { return nil }
+func (discardFile) Close() error                           { return nil }
+
+func openDestination(destination, rel string, size uint64) (destFile, error) {
+	if IsDiscard(destination) {
+		if err := checkRelativePath(rel); err != nil {
+			return nil, err
+		}
+		return discardFile{}, nil
+	}
 	path, err := DestinationPath(destination, rel)
 	if err != nil {
 		return nil, err
@@ -103,7 +123,8 @@ func openDestination(destination, rel string, size uint64) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
+	// Read-write so the UDP receiver can map the file.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
 	}

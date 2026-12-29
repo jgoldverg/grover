@@ -59,6 +59,12 @@ the sites have room right now. Change
 capacity polling, not the lease or activation wait. Optional `window_scan` with
 `count` and `step_hours` scans later start windows too.
 
+`"whole_host": true` under `vm` (as in `losa-salt-newy.json`) gives each node a
+server to itself: only workers with nothing allocated are chosen, and the VM
+takes all their cores (and RAM up to FABRIC's 384 GB VM maximum), so no other
+VM fits beside it. Workers with more than 64 cores are skipped, since one VM
+cannot take them whole. Empty workers are rare, so expect to wait for capacity.
+
 | Link | First address | Second address |
 |---|---|---|
 | Direct A–B | A: 192.168.100.1 | B: 192.168.100.2 |
@@ -72,7 +78,8 @@ addresses are not directly reachable from your laptop; use management SSH via
 the FABRIC bastion. No IP forwarding is enabled: the Grover relay application
 will relay transfers between its two interfaces.
 
-State and output are under `experiments/fabric_triangle/`:
+The script keeps each slice's state under `experiments/fabric/<slice-name>/`
+(created on first use; pick the slice with `--slice-name`):
 
 - `reservation.json`: slice ID, lease, placement and saved profile.
 - `endpoints.json`: SSH commands and per-link data addresses.
@@ -92,11 +99,11 @@ slice (works before `setup` and for any slice you own; writes `fabric/<slice>.ss
 fabric/.venv/bin/python fabric/survey.py ssh --slice-name grover-losa-newy
 ```
 
-An exclusive local lock prevents concurrent submission with the same state.
-Ambiguous submission failures retain state for portal reconciliation. Expired
-slices are not replaced or renewed automatically. For an intentional separate
-reservation use BOTH `--state experiments/fabric_triangle_new/reservation.json`
-and `--slice-name grover-triangle-new`. Never delete uncertain state just to retry.
+An exclusive local lock prevents concurrent submission for the same slice.
+When the recorded slice has ended (lease over, deleted, or dead), `watch` keeps
+its state as `reservation.ended-<time>.json` and reserves a new one; `setup`
+stops instead. Ambiguous submission failures retain state for portal
+reconciliation. A different `--slice-name` is a separate reservation.
 
 Shared NICs and hosts do not imply dedicated bandwidth or
 VM-attributable power measurements.

@@ -381,9 +381,24 @@ func (a *app) printSessions(w io.Writer, sessions []*pb.RouteSession) {
 		if s.ActiveJobId != "" {
 			job = "job " + s.ActiveJobId
 		}
-		fmt.Fprintf(t, "  %s\t%s\t%s\t%s\n", a.direction(s), protoName(s.Protocol), stateName(s.State), job)
+		fmt.Fprintf(t, "  %s\t%s\t%s\t%s\t%s\n", a.direction(s), protoName(s.Protocol), stateName(s.State),
+			dataPath(s), job)
 	}
 	t.Flush()
+}
+
+// dataPath is the addresses data crosses: where the source sends, then each
+// relay's onward address. A destination-origin session shows where the
+// receiver dials.
+func dataPath(s *pb.RouteSession) string {
+	if s.ConnectFrom == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION {
+		return "receiver dials " + endpointLabel(s.GetDestination().GetData())
+	}
+	path := []string{endpointLabel(s.GetData())}
+	for _, hop := range s.GetHops() {
+		path = append(path, endpointLabel(hop.Egress))
+	}
+	return "via " + strings.Join(path, " -> ")
 }
 
 // printDetail shows the data addresses, relay counters, and running job of

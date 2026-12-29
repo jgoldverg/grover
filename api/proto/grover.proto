@@ -56,7 +56,6 @@ message Tuning {
   uint32 udp_ack_every_ms = 8;
   uint64 udp_socket_read_bytes = 9;
   uint64 udp_socket_write_bytes = 10;
-  uint64 udp_write_flush_bytes = 11; // receive-side write coalescing
   string udp_flow_control = 12;      // fixed | bbr
 }
 
@@ -229,6 +228,8 @@ message EndpointRef { string endpoint_id = 1; }
 
 message StreamState {
   uint32 stream_id = 1;
+  // The stream's byte range (TCP). UDP streams take chunks of the file as they
+  // go, so they have no fixed range: offset and size are 0.
   uint64 offset = 2;
   uint64 size = 3;
   uint64 bytes_done = 4;
@@ -258,7 +259,7 @@ enum FileView {
 message SendMetrics {
   double source_seconds = 1;  // reading the source
   double send_seconds = 2;    // in socket writes (TCP: blocked on the network)
-  double window_seconds = 3;  // UDP: window full, waiting for ACKs
+  double window_seconds = 3;  // UDP: in-flight data at the window, waiting for ACKs
   double confirm_seconds = 4; // waiting for the receiver to confirm
   uint64 bytes_confirmed = 5; // acknowledged by the receiver
   uint64 inflight_bytes = 6;
@@ -279,6 +280,10 @@ message SendMetrics {
   double tcp_rwnd_limited_seconds = 19;   // receiver was not reading
   double tcp_sndbuf_limited_seconds = 20; // send buffer too small
   double tcp_delivery_rate_bps = 21;      // bytes per second, summed
+  // UDP pacing (flow bbr): time held back to keep to the pacing rate, and
+  // the rate now (bytes per second, summed; 0 when not pacing).
+  double pacing_seconds = 22;
+  double pacing_rate_bps = 23;
 }
 
 // ReceiveMetrics describe the receiving side.

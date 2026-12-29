@@ -62,7 +62,7 @@ func TestRangeReply(t *testing.T) {
 }
 
 func TestUDPStartRoundTrip(t *testing.T) {
-	s := UDPStartPacket{SessionKey: 42, Token: NewToken(), FileSize: 9, StreamIDs: []uint32{1, 2}, AckEveryPackets: 64, AckEveryMs: 2, WriteFlushBytes: 1 << 20, JobID: "j", RouteID: "r", Destination: "/d", RelativePath: "x"}
+	s := UDPStartPacket{SessionKey: 42, Token: NewToken(), FileSize: 9, StreamIDs: []uint32{1, 2}, AckEveryPackets: 64, AckEveryMs: 2, JobID: "j", RouteID: "r", Destination: "/d", RelativePath: "x"}
 	enc, err := s.Encode()
 	if err != nil {
 		t.Fatal(err)

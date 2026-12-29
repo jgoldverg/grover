@@ -22,6 +22,9 @@ func TestParseLocation(t *testing.T) {
 		"synthetic://100/a.bin":     {Path: "synthetic://100/a.bin"},
 		"uc:synthetic://100/a.bin":  {Node: "uc", Path: "synthetic://100/a.bin"},
 		"host:1:synthetic://5/name": {Node: "host:1", Path: "synthetic://5/name"},
+		"discard://":                {Path: "discard://"},
+		"tacc:discard://":           {Node: "tacc", Path: "discard://"},
+		"[::1]:22444:discard://":    {Node: "[::1]:22444", Path: "discard://"},
 	}
 	for in, want := range cases {
 		got, err := parseLocation(in)
@@ -33,6 +36,9 @@ func TestParseLocation(t *testing.T) {
 		if _, err := parseLocation(bad); err == nil {
 			t.Errorf("parseLocation(%q) should fail", bad)
 		}
+	}
+	if _, _, err := parseLocations([]string{"uc:discard://", "tacc:/x"}); err == nil {
+		t.Error("discard:// is not a source")
 	}
 }
 
@@ -178,6 +184,10 @@ func TestCLIEndToEnd(t *testing.T) {
 	env.must("route", "prepare", "via-relay", "--protocol", "tcp,udp")
 	if n := count(); n != 4 {
 		t.Fatalf("prepare should fill in the missing sessions, got %d", n)
+	}
+	overview := env.must("route", "status")
+	if !strings.Contains(overview, "via 127.0.0.1:") || !strings.Contains(overview, " -> 127.0.0.1:") {
+		t.Fatalf("route status should show each session's data path:\n%s", overview)
 	}
 	status := env.must("route", "status", "via-relay")
 	if !strings.Contains(status, "relay forwards 127.0.0.1:") || !strings.Contains(status, "dst -> src") {
