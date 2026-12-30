@@ -224,7 +224,7 @@ func (m *Manager) attachSession(ctx context.Context, j *job, sid string) error {
 }
 
 func (m *Manager) targetFor(s *pb.RouteSession) (*target, error) {
-	t := &target{protocol: s.GetProtocol()}
+	t := &target{protocol: s.GetProtocol(), mtuOf: m.opts.Ports.MTU}
 	if s.GetConnectFrom() == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION {
 		pool, err := m.endpoints.reversePool(s.GetSource().GetEndpointId())
 		if err != nil {

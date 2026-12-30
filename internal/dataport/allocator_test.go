@@ -2,6 +2,7 @@ package dataport
 
 import (
 	"net"
+	"net/netip"
 	"strconv"
 	"testing"
 )
@@ -156,5 +157,19 @@ func TestConnectUDPKeepsPort(t *testing.T) {
 	}
 	if err := l.ConnectUDP(peer.LocalAddr().(*net.UDPAddr)); err != nil {
 		t.Fatal("reconnecting a connected lease should work too:", err)
+	}
+}
+
+func TestMTUOfLocalAddress(t *testing.T) {
+	a, err := New(Options{BindHost: "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtu, ok := a.MTU(netip.MustParseAddr("127.0.0.1"))
+	if !ok || mtu < 1280 {
+		t.Fatalf("loopback MTU = %d, %v (interfaces %v)", mtu, ok, a.InterfaceMTUs())
+	}
+	if _, ok := a.MTU(netip.MustParseAddr("192.0.2.77")); ok {
+		t.Fatal("an address no interface has got an MTU")
 	}
 }

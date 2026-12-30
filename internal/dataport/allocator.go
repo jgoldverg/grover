@@ -27,6 +27,8 @@ type Allocator struct {
 	opts  Options
 	mu    sync.Mutex
 	inUse map[int]struct{}
+	mtus  map[netip.Addr]int // local address -> its interface's MTU, read at New
+	ifs   []string           // "name=mtu" per interface, for logs
 }
 
 // Lease is one bound port. Exactly one of TCP or UDP is set.
@@ -50,8 +52,39 @@ func New(opts Options) (*Allocator, error) {
 	if err := config.ValidatePortRange(opts.MinPort, opts.MaxPort); err != nil {
 		return nil, err
 	}
-	return &Allocator{opts: opts, inUse: make(map[int]struct{})}, nil
+	a := &Allocator{opts: opts, inUse: make(map[int]struct{}), mtus: map[netip.Addr]int{}}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("list interfaces: %w", err)
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil || len(addrs) == 0 {
+			continue
+		}
+		a.ifs = append(a.ifs, fmt.Sprintf("%s=%d", iface.Name, iface.MTU))
+		for _, addr := range addrs {
+			if p, err := netip.ParsePrefix(addr.String()); err == nil {
+				a.mtus[p.Addr()] = iface.MTU
+			}
+		}
+	}
+	return a, nil
 }
+
+// MTU is the MTU of the interface that has local address addr, as it was when
+// the allocator was created (groverd start). A connected socket's local
+// address names the interface its packets leave from.
+func (a *Allocator) MTU(addr netip.Addr) (int, bool) {
+	mtu, ok := a.mtus[addr.Unmap()]
+	return mtu, ok
+}
+
+// InterfaceMTUs lists the up interfaces with addresses as "name=mtu".
+func (a *Allocator) InterfaceMTUs() []string { return a.ifs }
 
 func (a *Allocator) AllocateTCP() (*Lease, error) {
 	return a.allocate("tcp", func(port int) (*Lease, error) {

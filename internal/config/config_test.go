@@ -34,7 +34,7 @@ udp_flow_control = "bbr"
 	if cfg.Port != 23000 || cfg.DataPortMin != 30000 || cfg.Tuning.Parallelism != 4 || cfg.Tuning.UDPFlowControl != "bbr" {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
-	if cfg.Tuning.Concurrency == 0 || cfg.Tuning.UDPMTU == 0 {
+	if cfg.Tuning.Concurrency == 0 || cfg.Tuning.UDPWindowPackets == 0 {
 		t.Fatalf("defaults lost under [tuning]: %+v", cfg.Tuning)
 	}
 }

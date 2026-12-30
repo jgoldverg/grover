@@ -80,7 +80,7 @@ Wants=network-online.target
 User=${{USER}}
 {pre}ExecStart=/usr/local/bin/groverd --control-host 127.0.0.1 --port {CONTROL_PORT} \\
   --insecure-control --data-port-min {DATA_PORTS[0]} --data-port-max {DATA_PORTS[1]} \\
-  --udp-mtu 8972 --udp-read-buffer 134217728 --udp-write-buffer 134217728 \\
+  --udp-read-buffer 134217728 --udp-write-buffer 134217728 \\
   --job-log-dir ${{HOME}}/grover-jobs --route-store-file ${{HOME}}/.grover/routes.json \\
   --pprof 127.0.0.1:6060{extra}
 Restart=on-failure

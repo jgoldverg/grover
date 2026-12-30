@@ -56,6 +56,10 @@ func (udpExecutor) TransferFile(ctx context.Context, t *FileTask) error {
 	}
 	defer release()
 	ctrl := conns[0]
+	mtu := int(t.Tuning.UDPMTU)
+	if mtu == 0 {
+		mtu = t.Target.udpMTU(ctrl)
+	}
 	key := randomSessionKey()
 	start, err := wire.UDPStartPacket{
 		SessionKey: key, Token: t.Target.token, FileSize: t.Plan.Size, StreamIDs: ids,
@@ -75,7 +79,7 @@ func (udpExecutor) TransferFile(ctx context.Context, t *FileTask) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[i] = sendUDPStream(ctx, t, conns[i], key, id, chunks)
+			errs[i] = sendUDPStream(ctx, t, conns[i], mtu, key, id, chunks)
 		}()
 	}
 	wg.Wait()
@@ -91,7 +95,7 @@ func (udpExecutor) TransferFile(ctx context.Context, t *FileTask) error {
 	return nil
 }
 
-func sendUDPStream(ctx context.Context, t *FileTask, conn *net.UDPConn, key, id uint32, chunks *chunkList) (err error) {
+func sendUDPStream(ctx context.Context, t *FileTask, conn *net.UDPConn, mtu int, key, id uint32, chunks *chunkList) (err error) {
 	// The stream's share is decided as it goes, so it has no fixed range.
 	stream := t.Progress.StartStream(id, 0, 0)
 	defer func() { stream.Done(err) }()
@@ -109,7 +113,7 @@ func sendUDPStream(ctx context.Context, t *FileTask, conn *net.UDPConn, key, id 
 		Transport:     udpdataplane.NewUDPConnTransport(conn),
 		SessionKey:    key,
 		StreamID:      id,
-		MTU:           int(t.Tuning.UDPMTU),
+		MTU:           mtu,
 		Collector:     t.Counters,
 		FlowControl:   t.Tuning.UDPFlowControl,
 		WindowPackets: int(t.Tuning.UDPWindowPackets),

@@ -19,7 +19,7 @@ func (f *tuningFlags) register(fs *pflag.FlagSet) {
 	fs.Uint32VarP(&f.concurrency, "concurrency", "c", 0, "files in flight (0 = node default)")
 	fs.Uint32VarP(&f.parallelism, "parallelism", "P", 0, "streams per file (0 = node default)")
 	fs.StringVar(&f.chunk, "chunk-size", "", "read/write buffer size, e.g. 1MiB")
-	fs.Uint32Var(&f.mtu, "udp-mtu", 0, "UDP datagram size in bytes")
+	fs.Uint32Var(&f.mtu, "udp-mtu", 0, "UDP datagram size in bytes (default: the sending interface's MTU minus 28)")
 	fs.Uint32Var(&f.window, "udp-window", 0, "UDP max in-flight packets per stream")
 	fs.Uint32Var(&f.batch, "udp-batch", 0, "UDP packets per sendmmsg/recvmmsg")
 	fs.Uint32Var(&f.ackPackets, "udp-ack-packets", 0, "UDP receiver ACKs every N packets")

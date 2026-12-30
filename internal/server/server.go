@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -50,6 +51,7 @@ func New(cfg config.Server, monitor *energy.RAPLMonitor) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	slog.Info("data interfaces", "mtu", strings.Join(ports.InterfaceMTUs(), " "))
 	routeStore, err := routes.Open(cfg.RouteStoreFile)
 	if err != nil {
 		return nil, err

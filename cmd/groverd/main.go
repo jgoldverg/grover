@@ -68,7 +68,7 @@ func run(args []string) error {
 	fs.Uint32Var(&t.Concurrency, "concurrency", t.Concurrency, "default files in flight per job")
 	fs.Uint32Var(&t.Parallelism, "parallelism", t.Parallelism, "default streams per file")
 	fs.Uint64Var(&t.ChunkSizeBytes, "chunk-size-bytes", t.ChunkSizeBytes, "default read/write buffer size")
-	fs.Uint32Var(&t.UDPMTU, "udp-mtu", t.UDPMTU, "default UDP datagram size")
+	fs.Uint32Var(&t.UDPMTU, "udp-mtu", t.UDPMTU, "default UDP datagram size (0 = the sending interface's MTU minus 28)")
 	fs.StringVar(&t.UDPFlowControl, "udp-flow-control", t.UDPFlowControl, "default UDP flow control: fixed|bbr")
 	fs.Uint32Var(&t.UDPWindowPackets, "udp-window-packets", t.UDPWindowPackets, "default UDP in-flight packets per stream")
 	fs.Uint32Var(&t.UDPBatchPackets, "udp-batch-packets", t.UDPBatchPackets, "UDP packets per sendmmsg/recvmmsg")
