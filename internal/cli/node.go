@@ -217,7 +217,9 @@ func nodeInfo(a *app) *cobra.Command {
 func printDescription(w io.Writer, name string, d *pb.NodeDescription) {
 	st := d.GetStatus()
 	t := table(w)
-	row := func(label, format string, args ...any) { fmt.Fprintf(t, "%s\t"+format+"\n", append([]any{label}, args...)...) }
+	row := func(label, format string, args ...any) {
+		fmt.Fprintf(t, "%s\t"+format+"\n", append([]any{label}, args...)...)
+	}
 	b := st.GetBuild()
 	row("node", "%s (%s)   build %s, %s %s/%s   up %s", name, dash(st.GetHostname()), buildLabel(b), b.GetGoVersion(),
 		b.GetOs(), b.GetArch(), formatDuration(time.Since(time.Unix(0, st.GetStartedAtUnixNano())).Round(time.Second)))

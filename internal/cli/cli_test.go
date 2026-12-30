@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jgoldverg/grover/internal/client"
 	"github.com/jgoldverg/grover/internal/config"
+	"github.com/jgoldverg/grover/internal/pb"
 	"github.com/jgoldverg/grover/internal/server"
 )
 
@@ -257,8 +259,8 @@ func TestProfileSSHSettings(t *testing.T) {
 	env := startNodes(t, 0)
 	env.must("profile", "set", "n1", "--server", "10.0.0.5:22444", "--insecure-control",
 		"--ssh-user", "ubuntu", "--ssh-key", "~/.ssh/node", "--ssh-jump", "me@bastion.example", "--ssh-jump-key", "~/.ssh/b")
-	out := env.must("profile", "list")
-	if !strings.Contains(out, "ssh ubuntu via me@bastion.example") {
+	out := env.must("profile", "list", "--no-check")
+	if !strings.Contains(out, "SSH USER") || !strings.Contains(strings.Join(strings.Fields(out), " "), "ubuntu me@bastion.example") {
 		t.Fatalf("profile list does not show ssh:\n%s", out)
 	}
 	cfg, err := config.LoadClient(env.cfgPath)
@@ -318,8 +320,18 @@ func TestNodeCommands(t *testing.T) {
 		}
 	}
 
-	// A route with a dead end still reports, naming the node that is down.
-	env.must("route", "put", "half", "--between", "a,dead")
+	// A route is saved on every node it names, so all of them must be up.
+	if out, err := env.run("route", "put", "half", "--between", "a,dead"); err == nil || !strings.Contains(err.Error(), "dead") {
+		t.Fatalf("route put to a dead node: %v\n%s", err, out)
+	}
+	// An end that dies later: route status still reports, naming it.
+	c, err := client.NewPool(config.Client{ServerURL: env.nodes[0], InsecureControl: true}).Get(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Routes.PutRoute(context.Background(), &pb.Route{Name: "half", A: env.nodes[0], B: "127.0.0.1:1"}); err != nil {
+		t.Fatal(err)
+	}
 	out = env.must("route", "status", "half")
 	if !strings.Contains(out, "dead down") {
 		t.Fatalf("route status with a dead end:\n%s", out)
@@ -327,5 +339,42 @@ func TestNodeCommands(t *testing.T) {
 	env.must("route", "put", "ab", "--between", "a,b")
 	if out := env.must("route", "status", "ab"); !strings.Contains(out, "all nodes up") {
 		t.Fatalf("route status with both ends up:\n%s", out)
+	}
+}
+
+func TestRoutesLiveOnTheirNodes(t *testing.T) {
+	env := startNodes(t, 3)
+	env.must("profile", "set", "a", "--server", env.nodes[0], "--insecure-control")
+	env.must("profile", "set", "b", "--server", env.nodes[1], "--insecure-control")
+	env.must("profile", "set", "c", "--server", env.nodes[2], "--insecure-control")
+	env.must("profile", "use", "c") // the default node is not on the route
+	env.must("route", "put", "ab", "--between", "a,b")
+
+	held := func(addr string) bool {
+		t.Helper()
+		c, err := client.NewPool(config.Client{ServerURL: addr, InsecureControl: true}).Get(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := c.Routes.ListRoutes(context.Background(), &pb.Empty{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(list.GetRoutes()) == 1 && list.GetRoutes()[0].Name == "ab"
+	}
+	if !held(env.nodes[0]) || !held(env.nodes[1]) || held(env.nodes[2]) {
+		t.Fatal("route ab should be on a and b, and not on c")
+	}
+	if out := env.must("route", "list"); !strings.Contains(out, "a <-> b") {
+		t.Fatalf("route list from a default node off the route:\n%s", out)
+	}
+	if out := env.must("route", "status", "ab"); !strings.Contains(out, "all nodes up") {
+		t.Fatalf("lookup by name:\n%s", out)
+	}
+	if out := env.must("route", "delete", "ab"); !strings.Contains(out, "from 2 node(s)") {
+		t.Fatalf("route delete:\n%s", out)
+	}
+	if held(env.nodes[0]) || held(env.nodes[1]) {
+		t.Fatal("route ab should be gone from both ends")
 	}
 }

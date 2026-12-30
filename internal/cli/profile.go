@@ -187,7 +187,7 @@ func profileDelete(a *app) *cobra.Command {
 // nodes were not checked.
 func printProfiles(cmd *cobra.Command, cfg config.Client, status map[string]string) {
 	t := table(cmd.OutOrStdout())
-	fmt.Fprintln(t, "\tNAME\tSTATUS\tSERVER\tTLS\tVIA\tCA CERT")
+	fmt.Fprintln(t, "\tNAME\tSTATUS\tSERVER\tTLS\tSSH USER\tSSH JUMP\tCA CERT")
 	for _, name := range cfg.ProfileNames() {
 		p := cfg.Profiles[name]
 		mark := ""
@@ -198,14 +198,11 @@ func printProfiles(cmd *cobra.Command, cfg config.Client, status map[string]stri
 		if p.InsecureControl {
 			tls = "no"
 		}
-		via := "-"
+		user, jump := "-", "-"
 		if p.Enabled() {
-			via = "ssh " + p.User
-			if p.Jump != "" {
-				via += " via " + p.Jump
-			}
+			user, jump = p.User, dash(p.Jump)
 		}
-		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", mark, name, dash(status[name]), p.ServerURL, tls, via, dash(p.CACertFile))
+		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", mark, name, dash(status[name]), p.ServerURL, tls, user, jump, dash(p.CACertFile))
 	}
 	t.Flush()
 	if len(cfg.Profiles) == 0 {
