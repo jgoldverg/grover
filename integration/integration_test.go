@@ -232,6 +232,34 @@ func TestAddressesAreChosenPerHop(t *testing.T) {
 	}
 }
 
+// A node behind NAT advertises its public address, but a peer on a subnet it
+// shares (a LAN, a stitched network) still reaches it there: shared subnets
+// are tried before the advertise host. 192.0.2.1 (TEST-NET-1) never answers.
+func TestSharedSubnetBeatsAdvertiseHost(t *testing.T) {
+	ctx := context.Background()
+	pool := newPool(t)
+	src, dst := startNodeOn(t, "0.0.0.0", ""), startNodeOn(t, "0.0.0.0", "192.0.2.1")
+	c, err := pool.Get(ctx, src.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := c.Nodes.GetInfo(ctx, &pb.Empty{}); err != nil {
+		t.Fatal(err)
+	} else if len(info.DataPrefixes) == 0 {
+		t.Skip("no non-loopback interface")
+	}
+	sess, err := orchestrate.Prepare(ctx, pool, orchestrate.Spec{Source: src.addr, Destination: dst.addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host := sess.Destination.Data.GetHost(); host == "192.0.2.1" || host == "" {
+		t.Fatalf("destination reached at %q, want its shared-subnet address", host)
+	}
+	if err := orchestrate.Close(ctx, pool, src.addr, sess.SessionId); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCloseRefusesBusySessionAndAbortFrees(t *testing.T) {
 	ctx := context.Background()
 	src, dst := startNode(t), startNode(t)

@@ -26,7 +26,7 @@ __pycache__/
 # created by `go mod vendor` (scripts/install_deps.sh); modules come from go.sum
 /vendor/
 
-# fablib logs written by fabric/survey.py
+# groverd logs from scripts/start-local-groverd-pair.sh and fablib
 /grover-*.log
 
 # compiled test binaries (go test -c / -cpuprofile)

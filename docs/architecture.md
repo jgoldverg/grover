@@ -57,9 +57,9 @@ data:  D ──dial──> relayN ──> … ──> S;  bytes then flow S -> D
 ```
 
 Each "next" above is an address resolved for that hop (`orchestrate/address.go`):
-the listener's `data_advertise_host` if set, otherwise its address on the
-narrowest subnet shared with the dialer (`NodeControl.GetInfo`). The dialer then
-proves it works with `NodeControl.Probe`, which presents a reserved probe token;
+the listener's addresses on subnets shared with the dialer, narrowest first
+(`NodeControl.GetInfo`), then its `data_advertise_host` if set. The dialer
+proves the first one that works with `NodeControl.Probe`, which presents a reserved probe token;
 the endpoint refuses it, showing that a Grover endpoint is really there. Probes
 travel through relays already built, so a ready session has been tested end to end.
 

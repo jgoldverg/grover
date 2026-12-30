@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"sort"
 
 	"google.golang.org/protobuf/proto"
@@ -16,25 +17,27 @@ import (
 
 // reachable returns ep with the address dialer should use to reach listener.
 // A multi-homed node has a different right answer for each peer, so the address
-// is picked per hop: the listener's configured advertise host if it has one,
-// otherwise its address on the narrowest subnet both nodes are on. Sharing a
-// subnet is not proof of connectivity, so the dialer also tests the address.
+// is picked per hop: the listener's addresses on subnets both nodes are on,
+// narrowest first, then its configured advertise host (ep's host) if it has
+// one. A node behind NAT can then advertise its public address and still be
+// reached over a LAN or a stitched network it shares with a peer. Sharing a
+// subnet is not proof of connectivity, so the dialer tests each address.
 func reachable(ctx context.Context, dialer, listener *client.Conn, protocol pb.DataProtocol, ep *pb.DataEndpoint) (*pb.DataEndpoint, error) {
-	hosts := []string{ep.GetHost()}
-	if ep.GetHost() == "" {
-		from, err := dialer.Nodes.GetInfo(ctx, &pb.Empty{})
-		if err != nil {
-			return nil, fmt.Errorf("addresses of %s: %w", dialer.Node.Name, err)
-		}
-		to, err := listener.Nodes.GetInfo(ctx, &pb.Empty{})
-		if err != nil {
-			return nil, fmt.Errorf("addresses of %s: %w", listener.Node.Name, err)
-		}
-		hosts = sharedHosts(from.GetDataPrefixes(), to.GetDataPrefixes())
-		if len(hosts) == 0 {
-			return nil, fmt.Errorf("%s and %s share no network (%v vs %v); set --data-advertise-host on %s to an address %s can dial",
-				dialer.Node.Name, listener.Node.Name, from.GetDataPrefixes(), to.GetDataPrefixes(), listener.Node.Name, dialer.Node.Name)
-		}
+	from, err := dialer.Nodes.GetInfo(ctx, &pb.Empty{})
+	if err != nil {
+		return nil, fmt.Errorf("addresses of %s: %w", dialer.Node.Name, err)
+	}
+	to, err := listener.Nodes.GetInfo(ctx, &pb.Empty{})
+	if err != nil {
+		return nil, fmt.Errorf("addresses of %s: %w", listener.Node.Name, err)
+	}
+	hosts := sharedHosts(from.GetDataPrefixes(), to.GetDataPrefixes())
+	if advertised := ep.GetHost(); advertised != "" && !slices.Contains(hosts, advertised) {
+		hosts = append(hosts, advertised)
+	}
+	if len(hosts) == 0 {
+		return nil, fmt.Errorf("%s and %s share no network (%v vs %v); set --data-advertise-host on %s to an address %s can dial",
+			dialer.Node.Name, listener.Node.Name, from.GetDataPrefixes(), to.GetDataPrefixes(), listener.Node.Name, dialer.Node.Name)
 	}
 	var errs []error
 	for _, host := range hosts {

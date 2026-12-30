@@ -187,6 +187,9 @@ address configuration. `route prepare` picks the listener's address on the
 narrowest subnet it shares with the dialing node, and the dialing node tests it.
 If two nodes share no subnet (typical across the internet), set
 `data_advertise_host` on the listening node to an address the other can dial.
+Shared subnets are still tried first, so a node behind NAT can advertise its
+public address and still be reached over a LAN or stitched network it shares
+with a peer.
 With `data_bind_host = "0.0.0.0"` only IPv4 addresses are considered.
 
 `control_host = "127.0.0.1"` makes the control API reachable only locally. Use
@@ -195,8 +198,10 @@ it whenever `insecure_control` is on, and give the CLI profile `--ssh-user` (plu
 then runs `ssh -W 127.0.0.1:<port>` to the `--server` host, so nothing needs to
 stay open between commands.
 
-For FABRIC, `fabric/survey.py` reserves, configures, and deploys everything; see
-[fabric/README.md](fabric/README.md).
+On testbed nodes, `scripts/deploy.py --inventory <inventory.json>` installs
+groverd, saves CLI profiles, and prepares routes. The inventory (nodes, ssh
+config, public addresses, measured hardware) comes from whatever reserved the
+nodes; the docstring in `scripts/deploy.py` says what it reads.
 
 Unknown keys are logged as warnings at startup, so stale configs show up.
 `groverd --help` lists every flag.

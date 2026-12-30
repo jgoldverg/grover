@@ -3,24 +3,27 @@
 # runs. Everything lands in experiments/profiles/<time>/: the transfer's
 # output and send.prof (grover-a) and recv.prof (grover-b).
 #
-#   scripts/profile-transfer.sh <slice-name> [extra grover transfer flags...]
-#   scripts/profile-transfer.sh grover-salt-star-wash
-#   scripts/profile-transfer.sh grover-salt-star-wash --protocol tcp
+#   scripts/profile-transfer.sh <ssh_config> [extra grover transfer flags...]
+#   scripts/profile-transfer.sh ~/testbeds/runs/grover-salt-star-wash/ssh_config
+#   scripts/profile-transfer.sh ~/testbeds/runs/grover-salt-star-wash/ssh_config --protocol tcp
+
+#
+# The ssh config is the one the nodes' inventory names; it needs hosts grover-a
+# and grover-b.
 #
 # Defaults: UDP, -P 16, BBR, 84.5 GiB synthetic -> discard://. Flags you pass
 # come after the defaults, so they win. Needs groverd started with --pprof
-# 127.0.0.1:6060 (fabric/deploy.py does this).
+# 127.0.0.1:6060 (scripts/deploy.py does this).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SLICE="${1:?usage: $0 <slice-name> [grover transfer flags...]}"
+SSH_CONFIG="${1:?usage: $0 <ssh_config> [grover transfer flags...]}"
 shift
-SSH_CONFIG="$ROOT_DIR/fabric/$SLICE.ssh"
 WARMUP="${WARMUP:-5}"     # seconds into the transfer before profiling
 SECONDS_PROFILED="${PROFILE_SECONDS:-10}"
 OUT="$ROOT_DIR/experiments/profiles/$(date +%Y%m%d-%H%M%S)"
 
-[[ -f "$SSH_CONFIG" ]] || { echo "no $SSH_CONFIG; run: fabric/.venv/bin/python fabric/survey.py ssh --slice-name $SLICE" >&2; exit 1; }
+[[ -f "$SSH_CONFIG" ]] || { echo "no ssh config at $SSH_CONFIG" >&2; exit 1; }
 mkdir -p "$OUT"
 node() { ssh -F "$SSH_CONFIG" -o BatchMode=yes "$@"; }
 
@@ -28,7 +31,7 @@ node() { ssh -F "$SSH_CONFIG" -o BatchMode=yes "$@"; }
 for n in grover-a grover-b; do
   if ! node "$n" 'curl -sf -o /dev/null http://127.0.0.1:6060/debug/pprof/' ; then
     echo "$n: groverd is not serving profiles on 127.0.0.1:6060. Redeploy:" >&2
-    echo "  fabric/.venv/bin/python fabric/survey.py deploy --slice-name $SLICE" >&2
+    echo "  scripts/deploy.py --inventory <the inventory.json next to $SSH_CONFIG>" >&2
     exit 1
   fi
 done
