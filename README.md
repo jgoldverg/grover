@@ -48,6 +48,10 @@ For a node that can only dial out (NAT, private networks), say so on the route:
 `--dialer edu`. Uploads and downloads then both work over TCP; UDP can be sent
 from the dialing node but not to it.
 
+UDP between two nodes that are both behind NAT or stateful firewalls needs no
+route option: when no direct address works, `route prepare` opens the path with
+NAT traversal (see [NAT traversal](#nat-traversal-udp)).
+
 ## Using it
 
 ### Nodes
@@ -56,8 +60,17 @@ from the dialing node but not to it.
 grover profile set uc   --server uc.example.edu:22444 --ca-cert ~/.grover/certs/grover-ca.crt
 grover profile set tacc --server tacc.example.edu:22444 --ca-cert ~/.grover/certs/grover-ca.crt
 grover profile use uc   # default node for commands that don't name one
-grover profile list
+grover profile list     # with each node's status (--no-check skips asking them)
+
+grover node status      # every profile: up/down and why, RTT, host, build (git commit), uptime, jobs
+grover node info uc     # host, CPU, memory, configured folders and their disks, interfaces (MTU,
+                        # link speed), data ports and STUN, socket buffers wanted vs granted by the
+                        # kernel, RAPL, and the node's default tuning
 ```
+
+`node status` warns when nodes run different builds; all nodes should run the
+same one. Host and CPU facts are read once when groverd starts; the rest when
+asked.
 
 Global flags: `--profile/-p`, `--server host:port`, `--insecure` (no TLS to any
 node), `--log-level debug`, `--json`.
@@ -96,9 +109,11 @@ grover transfer --route uc-tacc --protocol udp uc:/data/run1 tacc:/scratch/in
 grover transfer --route uc-tacc --detach uc:/data/run2 tacc:/scratch/in
 
 grover route list
-grover route status              # everything open on every route
+grover route status              # every route: which nodes are up, what is open, how
+                                 # each session reaches the other end, and failures
 grover route status uc-tacc      # plus data addresses and relay counters
 grover route prepare uc-tacc --protocol tcp,udp    # optional: open ahead of timed runs
+grover route prepare buff-mini --protocol udp --punch   # force NAT traversal (see below)
 grover route close uc-tacc
 ```
 
@@ -169,6 +184,7 @@ data_bind_host = "0.0.0.0"
 # data_advertise_host = "203.0.113.5"  # only to force one address, e.g. behind NAT
 data_port_min = 30000              # 0/0 = OS ephemeral ports
 data_port_max = 30199
+stun_servers = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"]  # default; [] turns NAT traversal off
 
 route_store_file = "~/.grover/routes.json"
 job_log_dir = "/var/log/grover"    # "" disables job logs
@@ -191,6 +207,48 @@ Shared subnets are still tried first, so a node behind NAT can advertise its
 public address and still be reached over a LAN or stitched network it shares
 with a peer.
 With `data_bind_host = "0.0.0.0"` only IPv4 addresses are considered.
+
+### NAT traversal (UDP)
+
+Two nodes behind NAT or stateful firewalls can still send UDP directly to each
+other over the public internet, as long as both may send UDP out. When no
+direct address works for a UDP path without relays (or with `route prepare
+--punch`), `route prepare` punches holes:
+
+1. The destination asks the STUN servers (`stun_servers`) from its data port
+   what public address they see.
+2. The source opens the session's sockets (a control socket, plus its default
+   concurrency x parallelism for data), learns each one's public address the
+   same way, and points them at the destination's public address.
+3. The CLI gives the destination those addresses, and the destination sends a
+   small PUNCH packet from its data port to each, which opens its own NAT or
+   firewall for them. The source's sockets have already sent to the
+   destination, which opened theirs.
+4. Every source socket must then get a PONG from the destination (only a
+   Grover endpoint with the session's token answers).
+
+Every file of the session borrows these sockets. When a job starts or is tuned
+(`grover job tune`) to more concurrency x parallelism than the session has
+sockets, the source opens the missing ones and asks the destination, over the
+control socket, to punch them too; the job continues on the sockets it has
+meanwhile. Every 15 s each socket sends a ping, which keeps the NAT entries
+open; after 45 s without answers on the control socket (an address changed, a
+node restarted) the session counts as lost, and the next transfer opens a new
+one.
+
+The CLI only exchanges addresses; data never passes through it or through
+whatever carries the control connection. What punching cannot cross:
+
+- NAT that gives a socket a different public port for each destination
+  (symmetric NAT, common behind enterprise firewalls and some VPNs). With two
+  STUN servers groverd notices this and says so; such a path needs a relay.
+- Networks that block outbound UDP, or UDP to the STUN servers.
+- Relays and TCP: NAT traversal is UDP-only and only on direct paths.
+
+Two nodes behind the same NAT reach each other through its public address only
+if the NAT supports hairpinning; shared subnets are tried first anyway.
+`udp_mtu` is not adjusted: over the internet the path usually carries 1472-byte
+datagrams, so set `--udp-mtu` to avoid fragmentation.
 
 `control_host = "127.0.0.1"` makes the control API reachable only locally. Use
 it whenever `insecure_control` is on, and give the CLI profile `--ssh-user` (plus

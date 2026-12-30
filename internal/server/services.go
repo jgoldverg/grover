@@ -26,6 +26,10 @@ func (t *transferService) CloseEndpoint(_ context.Context, req *pb.EndpointRef) 
 	return empty, t.s.Transfers.CloseEndpoint(req.GetEndpointId())
 }
 
+func (t *transferService) PunchEndpoint(ctx context.Context, req *pb.PunchEndpointRequest) (*pb.TransferEndpoint, error) {
+	return t.s.Transfers.PunchEndpoint(ctx, req.GetEndpointId(), req.GetPeers())
+}
+
 func (t *transferService) StartJob(ctx context.Context, req *pb.StartJobRequest) (*pb.Job, error) {
 	return t.s.Transfers.StartJob(ctx, req)
 }
@@ -90,7 +94,18 @@ func (n *nodeService) GetInfo(context.Context, *pb.Empty) (*pb.NodeInfo, error) 
 	return &pb.NodeInfo{DataAdvertiseHost: n.s.ports.AdvertiseHost(), DataPrefixes: prefixes}, err
 }
 
+func (n *nodeService) GetStatus(context.Context, *pb.Empty) (*pb.NodeStatus, error) {
+	return n.s.status(), nil
+}
+
+func (n *nodeService) Describe(ctx context.Context, _ *pb.Empty) (*pb.NodeDescription, error) {
+	return n.s.describe(ctx), nil
+}
+
 func (n *nodeService) Probe(ctx context.Context, req *pb.ProbeRequest) (*pb.Empty, error) {
+	if id := req.GetEndpointId(); id != "" {
+		return empty, n.s.Transfers.ProbePunched(ctx, id)
+	}
 	return empty, transfer.Probe(ctx, req.GetProtocol(), req.GetTarget())
 }
 
@@ -152,11 +167,20 @@ func (x *sessionService) CreateSession(_ context.Context, req *pb.RouteSession) 
 }
 
 func (x *sessionService) GetSession(_ context.Context, req *pb.SessionRef) (*pb.RouteSession, error) {
-	return x.s.Sessions.Get(req.GetSessionId())
+	sess, err := x.s.Sessions.Get(req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	x.s.health(sess)
+	return sess, nil
 }
 
 func (x *sessionService) ListSessions(_ context.Context, req *pb.ListSessionsRequest) (*pb.SessionList, error) {
-	return &pb.SessionList{Sessions: x.s.Sessions.List(req.GetRouteId())}, nil
+	list := x.s.Sessions.List(req.GetRouteId())
+	for _, sess := range list {
+		x.s.health(sess)
+	}
+	return &pb.SessionList{Sessions: list}, nil
 }
 
 func (x *sessionService) DeleteSession(_ context.Context, req *pb.SessionRef) (*pb.Empty, error) {

@@ -34,7 +34,7 @@ udp_flow_control = "bbr"
 	if cfg.Port != 23000 || cfg.DataPortMin != 30000 || cfg.Tuning.Parallelism != 4 || cfg.Tuning.UDPFlowControl != "bbr" {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
-	if cfg.Tuning.Concurrency == 0 || cfg.Tuning.UDPMTU == 0 {
+	if cfg.Tuning.Concurrency == 0 || cfg.Tuning.UDPWindowPackets == 0 {
 		t.Fatalf("defaults lost under [tuning]: %+v", cfg.Tuning)
 	}
 }
@@ -89,5 +89,34 @@ func TestClientSaveLoadRoundTrip(t *testing.T) {
 	}
 	if out.ActiveProfile != "uc" || out.Profiles["uc"].ServerURL != "uc:1" {
 		t.Fatalf("round trip: %+v", out)
+	}
+}
+
+func TestLoadServerStunServers(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		body string
+		want []string
+	}{
+		{"port = 23000\n", DefaultStunServers()},
+		{"stun_servers = [\"stun.example.org:3478\"]\n", []string{"stun.example.org:3478"}},
+		{"stun_servers = []\n", []string{}},
+	} {
+		path := filepath.Join(dir, "server.toml")
+		if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadServer(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.StunServers) != len(tc.want) {
+			t.Fatalf("%q: stun_servers = %v, want %v", tc.body, cfg.StunServers, tc.want)
+		}
+		for i := range tc.want {
+			if cfg.StunServers[i] != tc.want[i] {
+				t.Fatalf("%q: stun_servers = %v, want %v", tc.body, cfg.StunServers, tc.want)
+			}
+		}
 	}
 }

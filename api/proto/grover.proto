@@ -73,16 +73,101 @@ message Stats {
 // ---------------------------------------------------------------- nodes
 
 message NodeInfo {
-  // Configured override; when set it is the only address peers may dial.
+  // Configured address peers may dial, tried after shared-subnet addresses.
   string data_advertise_host = 1;
   // Addresses data sockets are reachable on, as CIDR (e.g. 192.168.100.1/30).
   repeated string data_prefixes = 2;
 }
 
-message ProbeRequest { DataProtocol protocol = 1; DataEndpoint target = 2; }
+message ProbeRequest {
+  DataProtocol protocol = 1;
+  DataEndpoint target = 2;
+  // Instead of target: check that every socket of this node's punched endpoint
+  // (SOURCE + origin SOURCE + UDP) still reaches its destination.
+  string endpoint_id = 3;
+}
+
+// NodeStatus is cheap: enough to tell whether a node is up and what it runs.
+message NodeStatus {
+  string hostname = 1;
+  BuildInfo build = 2;
+  int64 started_at_unix_nano = 3;
+  uint32 running_jobs = 4;
+  uint32 sessions = 5;
+}
+
+message BuildInfo {
+  string revision = 1;   // git commit the binary was built from; empty if unknown
+  bool modified = 2;     // built with uncommitted changes
+  string go_version = 3;
+  string os = 4;
+  string arch = 5;
+}
+
+// NodeDescription is everything groverd knows about its host and setup.
+// Host and CPU facts are read once at start; the rest when asked.
+message NodeDescription {
+  NodeStatus status = 1;
+  string os = 2;           // e.g. "ubuntu 24.04"
+  string kernel = 3;
+  string virtualization = 4; // "" = bare metal (or unknown), else e.g. "kvm (guest)"
+  string cpu_model = 5;
+  uint32 cpu_cores = 6;    // physical
+  uint32 cpu_threads = 7;  // logical
+  uint64 memory_total_bytes = 8;
+  uint64 memory_available_bytes = 9;
+  repeated NodeFolder folders = 10;
+  repeated NodeInterface interfaces = 11;
+  NodeDataPlane data_plane = 12;
+  NodeBuffers buffers = 13;
+  NodeEnergy energy = 14;
+  Tuning tuning_defaults = 15;
+}
+
+// NodeFolder is a path groverd is configured with, and the disk it is on.
+message NodeFolder {
+  string role = 1;          // "config", "job logs", "routes"
+  string path = 2;
+  uint64 disk_total_bytes = 3;
+  uint64 disk_free_bytes = 4;
+  string error = 5;         // e.g. the path does not exist yet
+}
+
+message NodeInterface {
+  string name = 1;
+  repeated string addresses = 2; // CIDR
+  uint32 mtu = 3;
+  uint64 speed_mbps = 4;         // 0 = unknown (Linux reports wired links only)
+}
+
+message NodeDataPlane {
+  string bind_host = 1;
+  string advertise_host = 2;
+  uint32 port_min = 3;
+  uint32 port_max = 4;
+  repeated string stun_servers = 5;
+}
+
+// NodeBuffers compares the socket buffers groverd asks for with what the
+// kernel allows and grants.
+message NodeBuffers {
+  uint64 udp_read_wanted_bytes = 1;
+  uint64 udp_read_granted_bytes = 2;
+  uint64 udp_write_wanted_bytes = 3;
+  uint64 udp_write_granted_bytes = 4;
+  // Kernel settings by name, e.g. net.core.rmem_max -> "212992".
+  map<string, string> kernel = 5;
+}
+
+message NodeEnergy {
+  bool monitoring = 1;
+  repeated string domains = 2;
+}
 
 service NodeControl {
   rpc GetInfo(Empty) returns (NodeInfo);
+  rpc GetStatus(Empty) returns (NodeStatus);
+  rpc Describe(Empty) returns (NodeDescription);
   // Probe checks, from this node, that a Grover data endpoint answers at target.
   rpc Probe(ProbeRequest) returns (Empty);
 }
@@ -160,6 +245,8 @@ enum EndpointRole {
 //   DESTINATION + origin SOURCE:      listener at `data`; senders dial it.
 //   SOURCE + origin DESTINATION:      listener at `data`; the destination dials it.
 //   DESTINATION + origin DESTINATION: dials `data` and keeps a connection pool open.
+//   SOURCE + origin SOURCE (UDP):     punched sockets for NAT traversal, connected
+//                                     to the destination's public address `data`.
 // Every data connection/stream must present `token`.
 message TransferEndpoint {
   string endpoint_id = 1;
@@ -171,6 +258,13 @@ message TransferEndpoint {
   DataEndpoint data = 7;
   bytes token = 8;
   int64 created_at_unix_nano = 9;
+  // NAT traversal. The public addresses STUN servers saw this endpoint's
+  // sockets at: one for a destination's data port (after PunchEndpoint), one
+  // per socket for punched sockets.
+  repeated DataEndpoint public = 10;
+  // STUN servers saw different public addresses for one socket: the NAT maps
+  // per destination (symmetric NAT), so a peer may see yet another address.
+  bool mapping_varies = 11;
 }
 
 message Hop {
@@ -191,13 +285,15 @@ message RouteSession {
   ConnectionOrigin connect_from = 4;
   string source_control = 5;
   string destination_control = 6;
-  TransferEndpoint source = 7;      // set when connect_from = DESTINATION
+  TransferEndpoint source = 7;      // connect_from = DESTINATION, or punched sockets
   TransferEndpoint destination = 8;
   repeated Hop hops = 9;
   DataEndpoint data = 10;           // where the source sends (origin SOURCE)
   RuntimeState state = 11;
   string active_job_id = 12;
   int64 created_at_unix_nano = 13;
+  // Why state is FAILED, e.g. a punched path whose keepalives went unanswered.
+  string error = 14;
 }
 
 message SessionRef { string session_id = 1; }
@@ -219,14 +315,27 @@ message PrepareEndpointRequest {
   EndpointRole role = 3;
   DataProtocol protocol = 4;
   ConnectionOrigin connect_from = 5;
-  // DESTINATION + origin DESTINATION only: where to dial, the token the
-  // source listener expects, and how many connections to keep open.
+  // DESTINATION + origin DESTINATION: where to dial, the token the source
+  // listener expects, and how many connections to keep open.
+  // SOURCE + origin SOURCE (UDP, punched): the destination's public data
+  // address, its token, and how many data sockets to open first (0 = this
+  // node's concurrency x parallelism; jobs that need more add sockets).
   DataEndpoint dial = 6;
   bytes token = 7;
   uint32 connections = 8;
 }
 
 message EndpointRef { string endpoint_id = 1; }
+
+// PunchEndpointRequest opens the NAT/firewall path for an endpoint.
+//   Destination UDP endpoint: learn its public address (STUN) and, with
+//   peers, send PUNCH packets from the data port to each of them.
+//   Punched sockets: wait until every socket gets a PONG from the destination.
+//   peers is unused.
+message PunchEndpointRequest {
+  string endpoint_id = 1;
+  repeated DataEndpoint peers = 2;
+}
 
 message StreamState {
   uint32 stream_id = 1;
@@ -362,6 +471,7 @@ message DeletePathRequest { string path = 1; }
 service TransferControl {
   rpc PrepareEndpoint(PrepareEndpointRequest) returns (TransferEndpoint);
   rpc CloseEndpoint(EndpointRef) returns (Empty);
+  rpc PunchEndpoint(PunchEndpointRequest) returns (TransferEndpoint);
   rpc StartJob(StartJobRequest) returns (Job);
   rpc GetJob(GetJobRequest) returns (Job);
   rpc ListJobs(ListJobsRequest) returns (JobList);

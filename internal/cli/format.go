@@ -176,7 +176,11 @@ func printJobSummary(w io.Writer, j *pb.Job, metrics []string) {
 	if tu := j.GetTuning(); tu != nil {
 		fmt.Fprintf(t, "tuning\tconcurrency=%d parallelism=%d chunk=%s", tu.GetConcurrency(), tu.GetParallelism(), formatBytes(tu.GetChunkSizeBytes()))
 		if j.GetProtocol() == pb.DataProtocol_DATA_PROTOCOL_UDP {
-			fmt.Fprintf(t, " mtu=%d window=%d flow=%s", tu.GetUdpMtu(), tu.GetUdpWindowPackets(), tu.GetUdpFlowControl())
+			mtu := "auto"
+			if tu.GetUdpMtu() != 0 {
+				mtu = fmt.Sprint(tu.GetUdpMtu())
+			}
+			fmt.Fprintf(t, " mtu=%s window=%d flow=%s", mtu, tu.GetUdpWindowPackets(), tu.GetUdpFlowControl())
 		}
 		fmt.Fprintln(t)
 	}

@@ -56,6 +56,10 @@ type Server struct {
 	DataAdvertiseHost string `toml:"data_advertise_host"`
 	DataPortMin       int    `toml:"data_port_min"`
 	DataPortMax       int    `toml:"data_port_max"`
+	// StunServers (host:port) tell this node its public address for NAT
+	// traversal. Empty turns NAT traversal off. With two or more, a node behind a
+	// NAT whose mapping depends on the destination (symmetric NAT) can say so.
+	StunServers []string `toml:"stun_servers"`
 
 	RouteStoreFile string `toml:"route_store_file"`
 	JobLogDir      string `toml:"job_log_dir"` // empty disables job logs
@@ -64,6 +68,9 @@ type Server struct {
 
 	// Tuning is the server-wide default for jobs started on this node.
 	Tuning tuning.Tuning `toml:"tuning"`
+
+	// Path is the file this config was read from ("" = defaults only).
+	Path string `toml:"-"`
 }
 
 // DefaultServer returns the built-in groverd defaults.
@@ -76,11 +83,18 @@ func DefaultServer() Server {
 		LogLevel:       "info",
 		LogFormat:      "text",
 		DataBindHost:   "0.0.0.0",
+		StunServers:    DefaultStunServers(),
 		RouteStoreFile: filepath.Join(dir, "routes.json"),
 		JobLogDir:      filepath.Join(dir, "jobs"),
 		EnergySampleMs: 1000,
 		Tuning:         tuning.Defaults(),
 	}
+}
+
+// DefaultStunServers are the STUN servers groverd asks by default: two
+// providers, so the answers can be compared.
+func DefaultStunServers() []string {
+	return []string{"stun.cloudflare.com:3478", "stun.l.google.com:19302"}
 }
 
 // DefaultServerConfigPath is ~/.grover/server_config.toml.
@@ -104,6 +118,7 @@ func LoadServer(path string) (Server, error) {
 		return cfg, fmt.Errorf("read server config %s: %w", path, err)
 	default:
 		logUndecoded(slog.LevelWarn, path, md)
+		cfg.Path = path
 	}
 	cfg.Tuning = tuning.Defaults().Merge(cfg.Tuning)
 	cfg.normalize()

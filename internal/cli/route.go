@@ -125,6 +125,7 @@ func routePrepare(a *app) *cobra.Command {
 	var from string
 	var protocols []string
 	var connections uint32
+	var punch bool
 	cmd := &cobra.Command{
 		Use:   "prepare <route>",
 		Short: "Open a route ahead of time (both directions unless --from is given)",
@@ -161,7 +162,7 @@ func routePrepare(a *app) *cobra.Command {
 					if err != nil {
 						return err
 					}
-					spec.Connections = connections
+					spec.Connections, spec.Punch = connections, punch
 					s, err := orchestrate.Acquire(ctx, a.pool, spec)
 					if err != nil {
 						return err
@@ -179,6 +180,7 @@ func routePrepare(a *app) *cobra.Command {
 	cmd.Flags().StringVar(&from, "from", "", "only the direction sending from this node")
 	cmd.Flags().StringSliceVar(&protocols, "protocol", []string{"tcp"}, "tcp, udp, or tcp,udp")
 	cmd.Flags().Uint32Var(&connections, "connections", 0, "connections kept open when the receiver dials (default 16)")
+	cmd.Flags().BoolVar(&punch, "punch", false, "open UDP paths with NAT traversal even if a direct address works (needs --protocol udp, no relays)")
 	return cmd
 }
 
@@ -238,10 +240,7 @@ func routeStatus(a *app) *cobra.Command {
 			}
 			var all []*pb.RouteSession
 			for i, r := range list {
-				sessions, err := a.sessions(ctx, r)
-				if err != nil {
-					return err
-				}
+				sessions, ends := a.routeHealth(ctx, r)
 				all = append(all, sessions...)
 				if a.jsonOut {
 					continue
@@ -249,7 +248,7 @@ func routeStatus(a *app) *cobra.Command {
 				if i > 0 {
 					fmt.Fprintln(w)
 				}
-				fmt.Fprintf(w, "%s: %s\n", r.Name, a.path(r))
+				fmt.Fprintf(w, "%s: %s   %s\n", r.Name, a.path(r), ends)
 				a.printSessions(w, sessions)
 				if len(args) == 1 {
 					a.printDetail(ctx, w, sessions)
@@ -287,6 +286,40 @@ func (a *app) routes(ctx context.Context) ([]*pb.Route, error) {
 
 // sessions lists a route's sessions in both directions. Each lives on the node
 // that sends.
+// routeHealth checks a route's nodes (ends and relays) in parallel and lists
+// the sessions open on the ends that answer. It never fails: a down node is
+// reported in the summary instead.
+func (a *app) routeHealth(ctx context.Context, r *pb.Route) ([]*pb.RouteSession, string) {
+	nodes := append([]string{r.A, r.B}, r.Via...)
+	checks := a.checkNodes(ctx, nodes)
+	var down []string
+	for _, c := range checks {
+		if c.err != nil {
+			down = append(down, fmt.Sprintf("%s down (%s)", a.cfg.NameOf(c.name), shortError(c.err)))
+		}
+	}
+	var sessions []*pb.RouteSession
+	for _, c := range checks[:2] { // sessions live on the sending end
+		if c.err != nil {
+			continue
+		}
+		conn, err := a.conn(ctx, c.name)
+		if err != nil {
+			continue
+		}
+		list, err := conn.Sessions.ListSessions(ctx, &pb.ListSessionsRequest{RouteId: r.Name})
+		if err != nil {
+			down = append(down, fmt.Sprintf("%s: %s", a.cfg.NameOf(c.name), shortError(err)))
+			continue
+		}
+		sessions = append(sessions, list.GetSessions()...)
+	}
+	if len(down) == 0 {
+		return sessions, "all nodes up"
+	}
+	return sessions, strings.Join(down, "; ")
+}
+
 func (a *app) sessions(ctx context.Context, r *pb.Route) ([]*pb.RouteSession, error) {
 	var out []*pb.RouteSession
 	for _, end := range []string{r.A, r.B} {
@@ -381,10 +414,26 @@ func (a *app) printSessions(w io.Writer, sessions []*pb.RouteSession) {
 		if s.ActiveJobId != "" {
 			job = "job " + s.ActiveJobId
 		}
-		fmt.Fprintf(t, "  %s\t%s\t%s\t%s\t%s\n", a.direction(s), protoName(s.Protocol), stateName(s.State),
-			dataPath(s), job)
+		fmt.Fprintf(t, "  %s\t%s\t%s\t%s\t%s\t%s\n", a.direction(s), protoName(s.Protocol), stateName(s.State),
+			pathKind(s), dataPath(s), job)
+		if s.GetError() != "" {
+			fmt.Fprintf(t, "  \t\t\t%s\n", s.GetError())
+		}
 	}
 	t.Flush()
+}
+
+// pathKind is how the session reaches the other end.
+func pathKind(s *pb.RouteSession) string {
+	switch {
+	case s.GetConnectFrom() == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION:
+		return "reverse"
+	case s.GetSource().GetEndpointId() != "":
+		return "punched"
+	case len(s.GetHops()) > 0:
+		return fmt.Sprintf("%d relay(s)", len(s.GetHops()))
+	}
+	return "direct"
 }
 
 // dataPath is the addresses data crosses: where the source sends, then each

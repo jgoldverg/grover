@@ -38,9 +38,17 @@ func startNode(t *testing.T) *node {
 
 func startNodeOn(t *testing.T, bind, advertise string) *node {
 	t.Helper()
+	return startNodeWith(t, bind, advertise, nil)
+}
+
+// startNodeWith starts a node that asks stunServers for its public address
+// (none: NAT traversal off, so tests never reach the internet).
+func startNodeWith(t *testing.T, bind, advertise string, stunServers []string) *node {
+	t.Helper()
 	cfg := config.DefaultServer()
 	cfg.InsecureControl = true
 	cfg.DataBindHost, cfg.DataAdvertiseHost = bind, advertise
+	cfg.StunServers = stunServers
 	cfg.JobLogDir = t.TempDir()
 	cfg.RouteStoreFile = filepath.Join(t.TempDir(), "routes.json")
 	srv, err := server.New(cfg, nil)

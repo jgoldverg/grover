@@ -5,6 +5,7 @@
 package dataport
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -26,6 +27,8 @@ type Allocator struct {
 	opts  Options
 	mu    sync.Mutex
 	inUse map[int]struct{}
+	mtus  map[netip.Addr]int // local address -> its interface's MTU, read at New
+	ifs   []string           // "name=mtu" per interface, for logs
 }
 
 // Lease is one bound port. Exactly one of TCP or UDP is set.
@@ -49,8 +52,39 @@ func New(opts Options) (*Allocator, error) {
 	if err := config.ValidatePortRange(opts.MinPort, opts.MaxPort); err != nil {
 		return nil, err
 	}
-	return &Allocator{opts: opts, inUse: make(map[int]struct{})}, nil
+	a := &Allocator{opts: opts, inUse: make(map[int]struct{}), mtus: map[netip.Addr]int{}}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("list interfaces: %w", err)
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil || len(addrs) == 0 {
+			continue
+		}
+		a.ifs = append(a.ifs, fmt.Sprintf("%s=%d", iface.Name, iface.MTU))
+		for _, addr := range addrs {
+			if p, err := netip.ParsePrefix(addr.String()); err == nil {
+				a.mtus[p.Addr()] = iface.MTU
+			}
+		}
+	}
+	return a, nil
 }
+
+// MTU is the MTU of the interface that has local address addr, as it was when
+// the allocator was created (groverd start). A connected socket's local
+// address names the interface its packets leave from.
+func (a *Allocator) MTU(addr netip.Addr) (int, bool) {
+	mtu, ok := a.mtus[addr.Unmap()]
+	return mtu, ok
+}
+
+// InterfaceMTUs lists the up interfaces with addresses as "name=mtu".
+func (a *Allocator) InterfaceMTUs() []string { return a.ifs }
 
 func (a *Allocator) AllocateTCP() (*Lease, error) {
 	return a.allocate("tcp", func(port int) (*Lease, error) {
@@ -172,6 +206,27 @@ func (a *Allocator) AdvertiseHost() string { return a.opts.AdvertiseHost }
 
 // Endpoint returns the advertised host and port.
 func (l *Lease) Endpoint() (string, uint32) { return l.AdvertiseHost, uint32(l.Port) }
+
+// ConnectUDP replaces a single unconnected UDP socket with one bound to the
+// same local address and connected to raddr. The port stays leased throughout.
+// A NAT keys its mapping on the local address and port, not on the socket, so
+// the new socket keeps the public address the old one was seen from (for
+// example by STUN, which a connected socket could not have asked).
+func (l *Lease) ConnectUDP(raddr *net.UDPAddr) error {
+	if l.UDP == nil || len(l.Readers) > 1 {
+		return errors.New("connect: lease is not a single UDP socket")
+	}
+	laddr := l.UDP.LocalAddr().(*net.UDPAddr)
+	if err := l.UDP.Close(); err != nil {
+		return err
+	}
+	conn, err := net.DialUDP("udp", &net.UDPAddr{IP: laddr.IP, Port: laddr.Port}, raddr)
+	if err != nil {
+		return fmt.Errorf("rebind %s to connect to %s: %w", laddr, raddr, err)
+	}
+	l.UDP, l.Readers = conn, []*net.UDPConn{conn}
+	return nil
+}
 
 // Close releases the socket and its port. Safe to call more than once.
 func (l *Lease) Close() error {

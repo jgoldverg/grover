@@ -93,6 +93,7 @@ default node (--profile / --server).`,
 
 	root.AddCommand(
 		profileCommand(a),
+		nodeCommand(a),
 		routeCommand(a),
 		transferCommand(a),
 		jobCommand(a),

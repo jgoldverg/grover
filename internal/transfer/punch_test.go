@@ -1,0 +1,115 @@
+package transfer
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jgoldverg/grover/internal/dataport"
+	"github.com/jgoldverg/grover/internal/stun"
+	"github.com/jgoldverg/grover/internal/tuning"
+	"github.com/jgoldverg/grover/internal/wire"
+)
+
+func listenLoopback(t *testing.T) *net.UDPConn {
+	t.Helper()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// A destination data port answers PING only with its own token, and hands
+// STUN replies (which start like data packets) to whoever asked.
+func TestDataPortAnswersPingAndSTUN(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	port := listenLoopback(t)
+	token := wire.NewToken()
+	e := newUDPEndpoint(ctx, []*net.UDPConn{port}, token, newReceiver("", nil), tuning.Defaults())
+	go e.serve()
+
+	peer, err := net.DialUDP("udp4", nil, port.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if err := pingUntilPong(ctx, peer, token, time.Second); err != nil {
+		t.Fatalf("ping with the right token: %v", err)
+	}
+	if err := pingUntilPong(ctx, peer, wire.NewToken(), 600*time.Millisecond); err == nil {
+		t.Fatal("ping with a wrong token was answered")
+	}
+
+	// A STUN success arriving on the data port reaches the waiting request.
+	want := netip.MustParseAddrPort("203.0.113.9:40000")
+	tx := stun.NewTxID()
+	got := e.stun.Expect(tx)
+	resp := stunSuccess(tx, want)
+	if _, err := listenLoopback(t).WriteToUDP(resp, port.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case addr := <-got:
+		if addr != want {
+			t.Fatalf("stun reply %v, want %v", addr, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stun reply did not reach the waiting request")
+	}
+}
+
+func stunSuccess(tx stun.TxID, addr netip.AddrPort) []byte {
+	b := []byte{0x01, 0x01, 0, 12, 0x21, 0x12, 0xA4, 0x42}
+	b = append(b, tx[:]...)
+	ip := addr.Addr().As4()
+	port := addr.Port() ^ 0x2112
+	return append(b, 0, 0x20, 0, 8, 0, 1, byte(port>>8), byte(port),
+		ip[0]^0x21, ip[1]^0x12, ip[2]^0xA4, ip[3]^0x42)
+}
+
+// Keepalive marks the path lost after rounds without PONGs on the control
+// socket, and the session then refuses new files.
+func TestKeepaliveNoticesLostPath(t *testing.T) {
+	ports, err := dataport.New(dataport.Options{BindHost: "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	silent := listenLoopback(t) // a destination that never answers
+	ps := &punchedSockets{peer: silent.LocalAddr().(*net.UDPAddr), token: wire.NewToken(), free: make(chan int, maxPunchSockets), every: 20 * time.Millisecond}
+	for i := range 3 {
+		l, err := ports.AllocateUDP()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.ConnectUDP(ps.peer); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			ps.ctrl = l
+			continue
+		}
+		ps.data = append(ps.data, l)
+		ps.free <- i - 1
+	}
+	defer ps.close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ps.keepalive(ctx)
+
+	deadline := time.Now().Add(15 * time.Second)
+	for ps.err() == nil && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := ps.err(); err == nil || !strings.Contains(err.Error(), "lost") {
+		t.Fatalf("lost path not noticed: %v", err)
+	}
+	if _, _, err := ps.take(ctx, 1); err == nil {
+		t.Fatal("a lost session still lends sockets")
+	}
+}

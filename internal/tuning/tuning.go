@@ -68,7 +68,7 @@ func Defaults() Tuning {
 		Concurrency:        4,
 		Parallelism:        1,
 		ChunkSizeBytes:     1 << 20,
-		UDPMTU:             1472,
+		UDPMTU:             0, // auto: the sending interface's MTU minus IP and UDP headers
 		UDPWindowPackets:   4096,
 		UDPBatchPackets:    64,
 		UDPAckEveryPackets: 32,
