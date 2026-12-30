@@ -87,8 +87,87 @@ message ProbeRequest {
   string endpoint_id = 3;
 }
 
+// NodeStatus is cheap: enough to tell whether a node is up and what it runs.
+message NodeStatus {
+  string hostname = 1;
+  BuildInfo build = 2;
+  int64 started_at_unix_nano = 3;
+  uint32 running_jobs = 4;
+  uint32 sessions = 5;
+}
+
+message BuildInfo {
+  string revision = 1;   // git commit the binary was built from; empty if unknown
+  bool modified = 2;     // built with uncommitted changes
+  string go_version = 3;
+  string os = 4;
+  string arch = 5;
+}
+
+// NodeDescription is everything groverd knows about its host and setup.
+// Host and CPU facts are read once at start; the rest when asked.
+message NodeDescription {
+  NodeStatus status = 1;
+  string os = 2;           // e.g. "ubuntu 24.04"
+  string kernel = 3;
+  string virtualization = 4; // "" = bare metal (or unknown), else e.g. "kvm (guest)"
+  string cpu_model = 5;
+  uint32 cpu_cores = 6;    // physical
+  uint32 cpu_threads = 7;  // logical
+  uint64 memory_total_bytes = 8;
+  uint64 memory_available_bytes = 9;
+  repeated NodeFolder folders = 10;
+  repeated NodeInterface interfaces = 11;
+  NodeDataPlane data_plane = 12;
+  NodeBuffers buffers = 13;
+  NodeEnergy energy = 14;
+  Tuning tuning_defaults = 15;
+}
+
+// NodeFolder is a path groverd is configured with, and the disk it is on.
+message NodeFolder {
+  string role = 1;          // "config", "job logs", "routes"
+  string path = 2;
+  uint64 disk_total_bytes = 3;
+  uint64 disk_free_bytes = 4;
+  string error = 5;         // e.g. the path does not exist yet
+}
+
+message NodeInterface {
+  string name = 1;
+  repeated string addresses = 2; // CIDR
+  uint32 mtu = 3;
+  uint64 speed_mbps = 4;         // 0 = unknown (Linux reports wired links only)
+}
+
+message NodeDataPlane {
+  string bind_host = 1;
+  string advertise_host = 2;
+  uint32 port_min = 3;
+  uint32 port_max = 4;
+  repeated string stun_servers = 5;
+}
+
+// NodeBuffers compares the socket buffers groverd asks for with what the
+// kernel allows and grants.
+message NodeBuffers {
+  uint64 udp_read_wanted_bytes = 1;
+  uint64 udp_read_granted_bytes = 2;
+  uint64 udp_write_wanted_bytes = 3;
+  uint64 udp_write_granted_bytes = 4;
+  // Kernel settings by name, e.g. net.core.rmem_max -> "212992".
+  map<string, string> kernel = 5;
+}
+
+message NodeEnergy {
+  bool monitoring = 1;
+  repeated string domains = 2;
+}
+
 service NodeControl {
   rpc GetInfo(Empty) returns (NodeInfo);
+  rpc GetStatus(Empty) returns (NodeStatus);
+  rpc Describe(Empty) returns (NodeDescription);
   // Probe checks, from this node, that a Grover data endpoint answers at target.
   rpc Probe(ProbeRequest) returns (Empty);
 }
@@ -213,6 +292,8 @@ message RouteSession {
   RuntimeState state = 11;
   string active_job_id = 12;
   int64 created_at_unix_nano = 13;
+  // Why state is FAILED, e.g. a punched path whose keepalives went unanswered.
+  string error = 14;
 }
 
 message SessionRef { string session_id = 1; }

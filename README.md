@@ -60,8 +60,17 @@ NAT traversal (see [NAT traversal](#nat-traversal-udp)).
 grover profile set uc   --server uc.example.edu:22444 --ca-cert ~/.grover/certs/grover-ca.crt
 grover profile set tacc --server tacc.example.edu:22444 --ca-cert ~/.grover/certs/grover-ca.crt
 grover profile use uc   # default node for commands that don't name one
-grover profile list
+grover profile list     # with each node's status (--no-check skips asking them)
+
+grover node status      # every profile: up/down and why, RTT, host, build (git commit), uptime, jobs
+grover node info uc     # host, CPU, memory, configured folders and their disks, interfaces (MTU,
+                        # link speed), data ports and STUN, socket buffers wanted vs granted by the
+                        # kernel, RAPL, and the node's default tuning
 ```
+
+`node status` warns when nodes run different builds; all nodes should run the
+same one. Host and CPU facts are read once when groverd starts; the rest when
+asked.
 
 Global flags: `--profile/-p`, `--server host:port`, `--insecure` (no TLS to any
 node), `--log-level debug`, `--json`.
@@ -100,7 +109,8 @@ grover transfer --route uc-tacc --protocol udp uc:/data/run1 tacc:/scratch/in
 grover transfer --route uc-tacc --detach uc:/data/run2 tacc:/scratch/in
 
 grover route list
-grover route status              # everything open on every route
+grover route status              # every route: which nodes are up, what is open, how
+                                 # each session reaches the other end, and failures
 grover route status uc-tacc      # plus data addresses and relay counters
 grover route prepare uc-tacc --protocol tcp,udp    # optional: open ahead of timed runs
 grover route prepare buff-mini --protocol udp --punch   # force NAT traversal (see below)

@@ -68,6 +68,9 @@ type Server struct {
 
 	// Tuning is the server-wide default for jobs started on this node.
 	Tuning tuning.Tuning `toml:"tuning"`
+
+	// Path is the file this config was read from ("" = defaults only).
+	Path string `toml:"-"`
 }
 
 // DefaultServer returns the built-in groverd defaults.
@@ -115,6 +118,7 @@ func LoadServer(path string) (Server, error) {
 		return cfg, fmt.Errorf("read server config %s: %w", path, err)
 	default:
 		logUndecoded(slog.LevelWarn, path, md)
+		cfg.Path = path
 	}
 	cfg.Tuning = tuning.Defaults().Merge(cfg.Tuning)
 	cfg.normalize()

@@ -285,3 +285,47 @@ func TestProfileSSHSettings(t *testing.T) {
 		t.Fatal("ssh key without --ssh-user was accepted")
 	}
 }
+
+func TestNodeCommands(t *testing.T) {
+	env := startNodes(t, 2)
+	env.must("profile", "set", "a", "--server", env.nodes[0], "--insecure-control")
+	env.must("profile", "set", "b", "--server", env.nodes[1], "--insecure-control")
+	env.must("profile", "set", "dead", "--server", "127.0.0.1:1", "--insecure-control")
+
+	out := env.must("profile", "list")
+	for _, want := range []string{"STATUS", "a     up", "dead  down"} {
+		if !strings.Contains(strings.Join(strings.Fields(out), "  "), strings.Join(strings.Fields(want), "  ")) {
+			t.Fatalf("profile list should show %q:\n%s", want, out)
+		}
+	}
+	if out := env.must("profile", "list", "--no-check"); strings.Contains(out, " up ") || strings.Contains(out, "down") {
+		t.Fatalf("--no-check should not ask the nodes:\n%s", out)
+	}
+
+	out = env.must("node", "status")
+	if strings.Count(out, " up ") != 2 || !strings.Contains(out, "down") {
+		t.Fatalf("node status:\n%s", out)
+	}
+	out = env.must("--json", "node", "status", "a")
+	if !strings.Contains(out, `"up": true`) || !strings.Contains(out, `"hostname"`) {
+		t.Fatalf("node status --json:\n%s", out)
+	}
+
+	out = env.must("node", "info", "a")
+	for _, want := range []string{"host", "cpu", "memory", "folders", "job logs", "interfaces", "buffers", "udp read", "defaults"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("node info should show %q:\n%s", want, out)
+		}
+	}
+
+	// A route with a dead end still reports, naming the node that is down.
+	env.must("route", "put", "half", "--between", "a,dead")
+	out = env.must("route", "status", "half")
+	if !strings.Contains(out, "dead down") {
+		t.Fatalf("route status with a dead end:\n%s", out)
+	}
+	env.must("route", "put", "ab", "--between", "a,b")
+	if out := env.must("route", "status", "ab"); !strings.Contains(out, "all nodes up") {
+		t.Fatalf("route status with both ends up:\n%s", out)
+	}
+}

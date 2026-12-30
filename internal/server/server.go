@@ -24,6 +24,7 @@ import (
 	"github.com/jgoldverg/grover/internal/dataport"
 	"github.com/jgoldverg/grover/internal/energy"
 	"github.com/jgoldverg/grover/internal/history"
+	"github.com/jgoldverg/grover/internal/nodeinfo"
 	"github.com/jgoldverg/grover/internal/pb"
 	"github.com/jgoldverg/grover/internal/relay"
 	"github.com/jgoldverg/grover/internal/routes"
@@ -33,6 +34,10 @@ import (
 
 type Server struct {
 	cfg       config.Server
+	monitor   *energy.RAPLMonitor
+	host      nodeinfo.Host // read once: gathering it touches many files
+	build     *pb.BuildInfo
+	started   time.Time
 	grpc      *grpc.Server
 	ports     *dataport.Allocator
 	Transfers *transfer.Manager
@@ -76,6 +81,10 @@ func New(cfg config.Server, monitor *energy.RAPLMonitor) (*Server, error) {
 	opts = append(opts, grpc.ChainUnaryInterceptor(unaryInterceptor), grpc.ChainStreamInterceptor(streamInterceptor))
 	s := &Server{
 		cfg:       cfg,
+		monitor:   monitor,
+		host:      nodeinfo.ReadHost(context.Background()),
+		build:     nodeinfo.Build(),
+		started:   time.Now(),
 		grpc:      grpc.NewServer(opts...),
 		ports:     ports,
 		Transfers: transfers,
@@ -106,6 +115,7 @@ func (s *Server) Run(ctx context.Context) error {
 // Serve serves on ln until ctx is cancelled, then shuts down gracefully.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	slog.Info("groverd listening", "addr", ln.Addr().String(), "tls", !s.cfg.InsecureControl,
+		"build", s.build.GetRevision(), "modified", s.build.GetModified(),
 		"data_advertise_host", s.cfg.DataAdvertiseHost, "job_log_dir", s.cfg.JobLogDir, "pid", os.Getpid())
 	errc := make(chan error, 1)
 	go func() { errc <- s.grpc.Serve(ln) }()

@@ -84,7 +84,7 @@ func profileSet(a *app) *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "saved profile %s\n", name)
-			printProfiles(cmd, cfg)
+			printProfiles(cmd, cfg, nil)
 			return nil
 		},
 	}
@@ -126,10 +126,11 @@ func profileUse(a *app) *cobra.Command {
 }
 
 func profileList(a *app) *cobra.Command {
-	return &cobra.Command{
+	var noCheck bool
+	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
-		Short:   "List profiles",
+		Short:   "List profiles and whether each node is up",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := config.LoadClient(a.configPath)
@@ -139,10 +140,21 @@ func profileList(a *app) *cobra.Command {
 			if a.jsonOut {
 				return printJSON(cmd.OutOrStdout(), cfg)
 			}
-			printProfiles(cmd, cfg)
+			status := map[string]string{}
+			if !noCheck {
+				for _, c := range a.checkNodes(cmd.Context(), cfg.ProfileNames()) {
+					status[c.name] = "up"
+					if c.err != nil {
+						status[c.name] = "down"
+					}
+				}
+			}
+			printProfiles(cmd, cfg, status)
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&noCheck, "no-check", false, "do not ask each node whether it is up")
+	return cmd
 }
 
 func profileDelete(a *app) *cobra.Command {
@@ -171,9 +183,11 @@ func profileDelete(a *app) *cobra.Command {
 	}
 }
 
-func printProfiles(cmd *cobra.Command, cfg config.Client) {
+// printProfiles lists profiles; status (name -> up/down) is empty when the
+// nodes were not checked.
+func printProfiles(cmd *cobra.Command, cfg config.Client, status map[string]string) {
 	t := table(cmd.OutOrStdout())
-	fmt.Fprintln(t, "\tNAME\tSERVER\tTLS\tVIA\tCA CERT")
+	fmt.Fprintln(t, "\tNAME\tSTATUS\tSERVER\tTLS\tVIA\tCA CERT")
 	for _, name := range cfg.ProfileNames() {
 		p := cfg.Profiles[name]
 		mark := ""
@@ -191,7 +205,7 @@ func printProfiles(cmd *cobra.Command, cfg config.Client) {
 				via += " via " + p.Jump
 			}
 		}
-		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\n", mark, name, p.ServerURL, tls, via, dash(p.CACertFile))
+		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", mark, name, dash(status[name]), p.ServerURL, tls, via, dash(p.CACertFile))
 	}
 	t.Flush()
 	if len(cfg.Profiles) == 0 {

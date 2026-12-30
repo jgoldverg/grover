@@ -127,6 +127,16 @@ func (m *Manager) PunchEndpoint(ctx context.Context, id string, peers []*pb.Data
 	return m.endpoints.Punch(ctx, id, peers)
 }
 
+// PunchedHealth is nil while a punched endpoint's path works, and the reason
+// once its keepalives found the path lost (or the endpoint is gone).
+func (m *Manager) PunchedHealth(id string) error {
+	ps, err := m.endpoints.punchedSockets(id)
+	if err != nil {
+		return err
+	}
+	return ps.err()
+}
+
 // ProbePunched checks that a punched endpoint on this node still reaches its
 // destination.
 func (m *Manager) ProbePunched(ctx context.Context, id string) error {

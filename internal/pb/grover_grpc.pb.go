@@ -30,8 +30,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	NodeControl_GetInfo_FullMethodName = "/grover.v1.NodeControl/GetInfo"
-	NodeControl_Probe_FullMethodName   = "/grover.v1.NodeControl/Probe"
+	NodeControl_GetInfo_FullMethodName   = "/grover.v1.NodeControl/GetInfo"
+	NodeControl_GetStatus_FullMethodName = "/grover.v1.NodeControl/GetStatus"
+	NodeControl_Describe_FullMethodName  = "/grover.v1.NodeControl/Describe"
+	NodeControl_Probe_FullMethodName     = "/grover.v1.NodeControl/Probe"
 )
 
 // NodeControlClient is the client API for NodeControl service.
@@ -39,6 +41,8 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type NodeControlClient interface {
 	GetInfo(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*NodeInfo, error)
+	GetStatus(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*NodeStatus, error)
+	Describe(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*NodeDescription, error)
 	// Probe checks, from this node, that a Grover data endpoint answers at target.
 	Probe(ctx context.Context, in *ProbeRequest, opts ...grpc.CallOption) (*Empty, error)
 }
@@ -61,6 +65,26 @@ func (c *nodeControlClient) GetInfo(ctx context.Context, in *Empty, opts ...grpc
 	return out, nil
 }
 
+func (c *nodeControlClient) GetStatus(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*NodeStatus, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NodeStatus)
+	err := c.cc.Invoke(ctx, NodeControl_GetStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *nodeControlClient) Describe(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*NodeDescription, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NodeDescription)
+	err := c.cc.Invoke(ctx, NodeControl_Describe_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *nodeControlClient) Probe(ctx context.Context, in *ProbeRequest, opts ...grpc.CallOption) (*Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Empty)
@@ -76,6 +100,8 @@ func (c *nodeControlClient) Probe(ctx context.Context, in *ProbeRequest, opts ..
 // for forward compatibility.
 type NodeControlServer interface {
 	GetInfo(context.Context, *Empty) (*NodeInfo, error)
+	GetStatus(context.Context, *Empty) (*NodeStatus, error)
+	Describe(context.Context, *Empty) (*NodeDescription, error)
 	// Probe checks, from this node, that a Grover data endpoint answers at target.
 	Probe(context.Context, *ProbeRequest) (*Empty, error)
 	mustEmbedUnimplementedNodeControlServer()
@@ -90,6 +116,12 @@ type UnimplementedNodeControlServer struct{}
 
 func (UnimplementedNodeControlServer) GetInfo(context.Context, *Empty) (*NodeInfo, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetInfo not implemented")
+}
+func (UnimplementedNodeControlServer) GetStatus(context.Context, *Empty) (*NodeStatus, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetStatus not implemented")
+}
+func (UnimplementedNodeControlServer) Describe(context.Context, *Empty) (*NodeDescription, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Describe not implemented")
 }
 func (UnimplementedNodeControlServer) Probe(context.Context, *ProbeRequest) (*Empty, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Probe not implemented")
@@ -133,6 +165,42 @@ func _NodeControl_GetInfo_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _NodeControl_GetStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NodeControlServer).GetStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NodeControl_GetStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NodeControlServer).GetStatus(ctx, req.(*Empty))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _NodeControl_Describe_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NodeControlServer).Describe(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NodeControl_Describe_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NodeControlServer).Describe(ctx, req.(*Empty))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _NodeControl_Probe_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ProbeRequest)
 	if err := dec(in); err != nil {
@@ -161,6 +229,14 @@ var NodeControl_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetInfo",
 			Handler:    _NodeControl_GetInfo_Handler,
+		},
+		{
+			MethodName: "GetStatus",
+			Handler:    _NodeControl_GetStatus_Handler,
+		},
+		{
+			MethodName: "Describe",
+			Handler:    _NodeControl_Describe_Handler,
 		},
 		{
 			MethodName: "Probe",

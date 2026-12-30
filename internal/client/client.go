@@ -130,13 +130,22 @@ func (p *Pool) Get(ctx context.Context, nameOrAddr string) (*Conn, error) {
 		return nil, err
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if c := p.conns[node.Addr]; c != nil {
+	c := p.conns[node.Addr]
+	p.mu.Unlock()
+	if c != nil {
 		return c, nil
 	}
-	c, err := Dial(ctx, node)
+	// Dial without the lock, so nodes are dialed in parallel (an ssh dial
+	// takes a while); if another caller won the race, keep its connection.
+	c, err = Dial(ctx, node)
 	if err != nil {
 		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if have := p.conns[node.Addr]; have != nil {
+		_ = c.Close()
+		return have, nil
 	}
 	p.conns[node.Addr] = c
 	return c, nil
