@@ -26,6 +26,10 @@ func (t *transferService) CloseEndpoint(_ context.Context, req *pb.EndpointRef) 
 	return empty, t.s.Transfers.CloseEndpoint(req.GetEndpointId())
 }
 
+func (t *transferService) PunchEndpoint(ctx context.Context, req *pb.PunchEndpointRequest) (*pb.TransferEndpoint, error) {
+	return t.s.Transfers.PunchEndpoint(ctx, req.GetEndpointId(), req.GetPeers())
+}
+
 func (t *transferService) StartJob(ctx context.Context, req *pb.StartJobRequest) (*pb.Job, error) {
 	return t.s.Transfers.StartJob(ctx, req)
 }
@@ -91,6 +95,9 @@ func (n *nodeService) GetInfo(context.Context, *pb.Empty) (*pb.NodeInfo, error) 
 }
 
 func (n *nodeService) Probe(ctx context.Context, req *pb.ProbeRequest) (*pb.Empty, error) {
+	if id := req.GetEndpointId(); id != "" {
+		return empty, n.s.Transfers.ProbePunched(ctx, id)
+	}
 	return empty, transfer.Probe(ctx, req.GetProtocol(), req.GetTarget())
 }
 

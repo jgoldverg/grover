@@ -58,6 +58,7 @@ func run(args []string) error {
 	fs.StringVar(&cfg.DataAdvertiseHost, "data-advertise-host", cfg.DataAdvertiseHost, "force the address peers dial for data, e.g. behind NAT (default: chosen per hop from this node's interfaces)")
 	fs.IntVar(&cfg.DataPortMin, "data-port-min", cfg.DataPortMin, "lowest data port (0 = OS ephemeral ports)")
 	fs.IntVar(&cfg.DataPortMax, "data-port-max", cfg.DataPortMax, "highest data port")
+	fs.StringSliceVar(&cfg.StunServers, "stun-server", cfg.StunServers, "STUN server host:port for NAT traversal, repeatable (--stun-server= turns NAT traversal off)")
 	fs.StringVar(&cfg.RouteStoreFile, "route-store-file", cfg.RouteStoreFile, "route definitions JSON")
 	fs.StringVar(&cfg.JobLogDir, "job-log-dir", cfg.JobLogDir, "job log directory (empty disables job logs)")
 	fs.BoolVar(&cfg.EnergyMonitor, "energy-monitor", cfg.EnergyMonitor, "sample Intel RAPL energy; startup fails if unavailable")

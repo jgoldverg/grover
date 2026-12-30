@@ -31,6 +31,10 @@ type Spec struct {
 	Protocol    pb.DataProtocol
 	ConnectFrom pb.ConnectionOrigin
 	Connections uint32 // connect_from=destination: connections the destination keeps open
+	// Punch opens the path with NAT traversal even when a direct address
+	// works (UDP, no relays). Without it, NAT traversal is the fallback when no
+	// direct address does.
+	Punch bool
 }
 
 // RouteSpec is the path a transfer from source to destination takes over a
@@ -159,7 +163,25 @@ func Prepare(ctx context.Context, pool *client.Pool, spec Spec) (_ *pb.RouteSess
 			}
 			next, listener = hop.Ingress, relay
 		}
-		if next, err = reachable(ctx, src, listener, spec.Protocol, next); err != nil {
+		punchable := len(spec.Via) == 0 && spec.Protocol == pb.DataProtocol_DATA_PROTOCOL_UDP
+		if spec.Punch && !punchable {
+			return nil, errors.New("--punch (NAT traversal) needs a UDP path without relays")
+		}
+		if spec.Punch {
+			err = errors.New("direct addresses skipped (--punch)")
+		} else {
+			next, err = reachable(ctx, src, listener, spec.Protocol, next)
+		}
+		if err != nil && punchable {
+			direct := err
+			if next, err = punch(ctx, src, dst, spec, sess); err != nil {
+				return nil, fmt.Errorf("%s cannot reach %s directly (%v), and NAT traversal failed: %w", src.Node.Name, dst.Node.Name, direct, err)
+			}
+		}
+		if err != nil {
+			if spec.Protocol == pb.DataProtocol_DATA_PROTOCOL_UDP && len(spec.Via) > 0 {
+				err = fmt.Errorf("%w (NAT traversal is only tried on paths without relays)", err)
+			}
 			return nil, err
 		}
 		if len(hops) > 0 {
@@ -176,6 +198,54 @@ func Prepare(ctx context.Context, pool *client.Pool, spec Spec) (_ *pb.RouteSess
 	}
 	slog.Info("session ready", "session_id", created.SessionId)
 	return created, nil
+}
+
+// punch opens a NAT-traversed path from src to dst's UDP endpoint
+// (docs/architecture.md, "Punched sessions"):
+//
+//  1. dst learns its data port's public address from STUN;
+//  2. src opens the session's sockets, learns theirs, and connects them to it;
+//  3. dst sends PUNCH from its data port to each of them;
+//  4. src waits until every socket gets a PONG back.
+//
+// The punched sockets are recorded as the session's source endpoint, so
+// release closes them. It returns the address src sends to.
+func punch(ctx context.Context, src, dst *client.Conn, spec Spec, sess *pb.RouteSession) (*pb.DataEndpoint, error) {
+	d, err := dst.Transfers.PunchEndpoint(ctx, &pb.PunchEndpointRequest{EndpointId: sess.Destination.GetEndpointId()})
+	if err != nil {
+		return nil, fmt.Errorf("public address of %s: %w", dst.Node.Name, err)
+	}
+	if len(d.GetPublic()) == 0 {
+		return nil, fmt.Errorf("%s reported no public address", dst.Node.Name)
+	}
+	public := d.GetPublic()[0]
+	sess.Destination = d
+	if sess.Source, err = src.Transfers.PrepareEndpoint(ctx, &pb.PrepareEndpointRequest{
+		SessionId: sess.SessionId, RouteId: sess.RouteId, Role: pb.EndpointRole_ENDPOINT_ROLE_SOURCE,
+		Protocol: pb.DataProtocol_DATA_PROTOCOL_UDP, ConnectFrom: pb.ConnectionOrigin_CONNECTION_ORIGIN_SOURCE,
+		Dial: public, Token: d.GetToken(),
+	}); err != nil {
+		return nil, fmt.Errorf("open punched sockets on %s: %w", src.Node.Name, err)
+	}
+	if _, err := dst.Transfers.PunchEndpoint(ctx, &pb.PunchEndpointRequest{EndpointId: d.GetEndpointId(), Peers: sess.Source.GetPublic()}); err != nil {
+		return nil, fmt.Errorf("punch from %s: %w", dst.Node.Name, err)
+	}
+	opened, err := src.Transfers.PunchEndpoint(ctx, &pb.PunchEndpointRequest{EndpointId: sess.Source.GetEndpointId()})
+	if err != nil {
+		for _, ep := range []struct {
+			node   string
+			varies bool
+		}{{dst.Node.Name, d.GetMappingVaries()}, {src.Node.Name, sess.Source.GetMappingVaries()}} {
+			if ep.varies {
+				err = fmt.Errorf("%w; STUN servers saw %s at different addresses (symmetric NAT), which punching cannot get through: this path needs a relay", err, ep.node)
+			}
+		}
+		return nil, err
+	}
+	sess.Source = opened
+	slog.Info("hop address selected", "from", src.Node.Name, "to", dst.Node.Name, "host", public.GetHost(),
+		"port", public.GetPort(), "punched", true, "sockets", len(opened.GetPublic()))
+	return public, nil
 }
 
 // createForward opens a forward on relay i toward next, which listens on
@@ -277,8 +347,16 @@ func Acquire(ctx context.Context, pool *client.Pool, spec Spec) (*pb.RouteSessio
 			s.GetDestinationControl() != dst.Node.Addr || s.GetConnectFrom() != spec.ConnectFrom || !sameRelays(s, spec, pool) {
 			continue
 		}
+		punched := s.GetConnectFrom() == pb.ConnectionOrigin_CONNECTION_ORIGIN_SOURCE && s.GetSource().GetEndpointId() != ""
+		if spec.Punch && !punched {
+			continue
+		}
 		if s.GetConnectFrom() == pb.ConnectionOrigin_CONNECTION_ORIGIN_SOURCE {
-			if _, err := src.Nodes.Probe(ctx, &pb.ProbeRequest{Protocol: s.GetProtocol(), Target: s.GetData()}); err != nil {
+			probe := &pb.ProbeRequest{Protocol: s.GetProtocol(), Target: s.GetData()}
+			if punched {
+				probe = &pb.ProbeRequest{EndpointId: s.GetSource().GetEndpointId()}
+			}
+			if _, err := src.Nodes.Probe(ctx, probe); err != nil {
 				slog.Info("replacing stale session", "session_id", s.SessionId, "error", err)
 				if err := Close(ctx, pool, spec.Source, s.SessionId); err != nil {
 					slog.Warn("closing stale session was incomplete", "session_id", s.SessionId, "error", err)

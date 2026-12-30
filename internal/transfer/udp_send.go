@@ -24,28 +24,22 @@ const (
 	udpResendEvery  = 250 * time.Millisecond
 )
 
-// udpExecutor sends one file as a UDP session:
+// udpExecutor sends one file as a UDP session, one socket per stream:
 //
-//  1. START (resent until READY) on a control socket,
+//  1. START (resent until READY) on stream 1's socket,
 //  2. each stream sends chunks of the file, taken from a list the streams
 //     share, from its own socket via udpdataplane,
-//  3. START is resent until the receiver answers DONE (file synced).
+//  3. START is resent on stream 1's socket until the receiver answers DONE
+//     (file synced).
+//
+// The sockets are dialed for the file, or borrowed from a punched session's
+// sockets, whose NAT entries are already open (punch.go).
 //
 // The receiver answers a repeated START for a finished session with DONE
 // again, so a lost DONE costs one resend interval, not a failure.
 type udpExecutor struct{}
 
 func (udpExecutor) TransferFile(ctx context.Context, t *FileTask) error {
-	addr, err := net.ResolveUDPAddr("udp", endpointAddr(t.Target.data))
-	if err != nil {
-		return err
-	}
-	ctrl, err := net.DialUDP("udp", nil, addr)
-	if err != nil {
-		return err
-	}
-	defer ctrl.Close()
-
 	chunks, err := newChunkList(t.Plan, int(t.Tuning.Parallelism))
 	if err != nil {
 		return err
@@ -56,6 +50,12 @@ func (udpExecutor) TransferFile(ctx context.Context, t *FileTask) error {
 	for i := range ids {
 		ids[i] = uint32(i + 1)
 	}
+	conns, release, err := t.Target.udpSockets(ctx, len(ids))
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctrl := conns[0]
 	key := randomSessionKey()
 	start, err := wire.UDPStartPacket{
 		SessionKey: key, Token: t.Target.token, FileSize: t.Plan.Size, StreamIDs: ids,
@@ -75,7 +75,7 @@ func (udpExecutor) TransferFile(ctx context.Context, t *FileTask) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[i] = sendUDPStream(ctx, t, addr, key, id, chunks)
+			errs[i] = sendUDPStream(ctx, t, conns[i], key, id, chunks)
 		}()
 	}
 	wg.Wait()
@@ -91,18 +91,13 @@ func (udpExecutor) TransferFile(ctx context.Context, t *FileTask) error {
 	return nil
 }
 
-func sendUDPStream(ctx context.Context, t *FileTask, addr *net.UDPAddr, key, id uint32, chunks *chunkList) (err error) {
+func sendUDPStream(ctx context.Context, t *FileTask, conn *net.UDPConn, key, id uint32, chunks *chunkList) (err error) {
 	// The stream's share is decided as it goes, so it has no fixed range.
 	stream := t.Progress.StartStream(id, 0, 0)
 	defer func() { stream.Done(err) }()
 	if chunks.count() == 0 {
 		return nil
 	}
-	conn, err := net.DialUDP("udp", nil, addr)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
 	setUDPBuffers(conn, t.Tuning.UDPSocketRead, t.Tuning.UDPSocketWrite)
 	readsDisk := !IsSynthetic(t.Plan.SourcePath)
 	source := countedChunks{chunks, func(n int) {

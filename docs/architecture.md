@@ -63,6 +63,47 @@ proves the first one that works with `NodeControl.Probe`, which presents a reser
 the endpoint refuses it, showing that a Grover endpoint is really there. Probes
 travel through relays already built, so a ready session has been tested end to end.
 
+### Punched sessions (NAT traversal, `transfer/punch.go`)
+
+If no address works for a UDP path without relays (or `Spec.Punch` is set),
+`orchestrate.punch` opens it through NATs and stateful firewalls. A NAT lets a
+packet in only on a socket that has sent to that packet's source, and keys its
+mapping on the local address and port. So both ends must send first, to the
+other's public address, from the sockets that will carry the data:
+
+```
+1. destination.PunchEndpoint(ep)            STUN from the data port -> public D
+2. source.PrepareEndpoint(SOURCE, UDP, dial=D, token, n)
+     n sockets: bind, STUN each (the first asks every server), close and
+     rebind the same port connected to D   -> public S1..Sn
+3. destination.PunchEndpoint(ep, peers=S1..Sn)
+     PUNCH from the data port to each Si, every 100 ms for 10 s
+4. source.PunchEndpoint(sockets)            PING each socket until its PONG
+5. session: data = D, source = the punched sockets
+```
+
+STUN can't be asked from a connected socket (it would send only to the
+destination), hence the rebind in step 2. The data port's readers are already
+running in step 1, so a STUN reply reaches them; it begins like a data packet
+(`01 01`), and `dispatch` hands packets that match no session to `stun.Pending`.
+Known sessions never pay for that check.
+
+Every file of a punched session borrows its data sockets instead of dialing
+(`target.udpSockets`). The set starts at the source node's default
+concurrency x parallelism; when `StartJob` or `TuneJob` needs more,
+`punchedSockets.ensure` opens and STUNs the missing ones and sends
+PUNCH_REQ (token, their public addresses) on the control socket, the one socket
+files never borrow. The destination punches them and answers PUNCHED; each new
+socket must then get a PONG before files may use it. Because sockets are
+reused, a stream only accepts status packets with its own session key.
+
+Every 15 s each socket sends a PING, which keeps both NATs' entries alive; the
+control socket waits for its PONG, so a lost path is noticed even during a job:
+after three rounds without one the sockets refuse new files. `Acquire` probes punched sessions with a PING
+on every socket (`ProbeRequest.endpoint_id`) and replaces dead ones. With two
+STUN servers, an endpoint whose servers saw different addresses reports
+`mapping_varies` (symmetric NAT), and a failed punch names it.
+
 Endpoints and forwards have no TTL. They live until `route close`, which deletes
 the session record first (refused while a job is running), then the forwards,
 then the endpoints. Everything is in memory, so a groverd restart drops its
@@ -82,8 +123,8 @@ sessions. The next transfer opens new ones.
      sent on a pooled, authenticated connection and acknowledged by the
      destination after `fsync`. Broken connections are retried on a fresh one.
      Errors the destination reports are not retried.
-   - **udp** (`udp_send.go`) – START → READY handshake on a control socket,
-     then up to `parallelism` `udpdataplane` streams that take chunks of the
+   - **udp** (`udp_send.go`) – START → READY handshake on stream 1's socket,
+     then up to `parallelism` `udpdataplane` streams, one socket each, that take chunks of the
      file (a quarter of a stream's share, 1–64 MiB) from a list they share, so
      a fast stream sends more and none idles while a slow one finishes; then
      START until DONE (the file is synced).
@@ -120,7 +161,10 @@ flight. On Linux and macOS the streams write the file through a shared mapping
 of the whole file (`mmap_unix.go`), so they neither
 make a syscall per packet nor take turns on the file's write lock. Control packets (`"GRVRUDP2" kind key …`) are
 START (token, size, stream ids, receiver tuning, destination, path), READY,
-DONE, and ERROR. A repeated START is answered with the session's current state,
+DONE, and ERROR, plus for punched sessions PUNCH (opens a NAT entry; dropped on
+arrival), PING (token; answered with PONG only if it matches), PONG, PUNCH_REQ
+(token and up to 200 IPv4 addresses to punch), and PUNCHED.
+A repeated START is answered with the session's current state,
 so lost control packets only cost a resend interval. Data and status packets
 are `internal/udpwire`.
 
@@ -181,6 +225,9 @@ Known problems, and where they are:
   datagrams, large windows). It recovers, but pacing, a startup window, and
   receive-queue backpressure are the next tuning work.
 - UDP toward a node that must dial (`connect-from destination`) is not implemented.
+- NAT traversal is UDP-only and only on paths without relays. Symmetric NAT on
+  either end defeats it; that needs a relay both ends dial out to (TURN-like),
+  which does not exist yet.
 - Sessions are not persisted. The next transfer after a groverd restart opens new ones.
 - Control-plane TLS authenticates the server only. Any client that can reach the
   control port can drive the node.

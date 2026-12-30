@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 
 	"github.com/jgoldverg/grover/internal/metrics"
 	"github.com/jgoldverg/grover/internal/pb"
@@ -48,7 +49,36 @@ type target struct {
 	protocol pb.DataProtocol
 	data     *pb.DataEndpoint // nil for destination-origin sessions
 	token    []byte
-	conns    connSource // TCP connections (dialed or destination-originated)
+	conns    connSource      // TCP connections (dialed or destination-originated)
+	punched  *punchedSockets // UDP over NAT traversal: borrow these instead of dialing
+}
+
+// udpSockets returns n sockets connected to the destination for one file,
+// and a function that gives them back: borrowed from a punched session, or
+// dialed fresh otherwise.
+func (t *target) udpSockets(ctx context.Context, n int) ([]*net.UDPConn, func(), error) {
+	if t.punched != nil {
+		return t.punched.take(ctx, n)
+	}
+	addr, err := net.ResolveUDPAddr("udp", endpointAddr(t.data))
+	if err != nil {
+		return nil, nil, err
+	}
+	conns := make([]*net.UDPConn, 0, n)
+	closeAll := func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}
+	for range n {
+		c, err := net.DialUDP("udp", nil, addr)
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+		conns = append(conns, c)
+	}
+	return conns, closeAll, nil
 }
 
 // dispatchExecutor picks the executor for a task.

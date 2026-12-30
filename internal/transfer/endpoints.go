@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ type endpoints struct {
 	ports  *dataport.Allocator
 	recv   *receiver
 	tuning tuning.Tuning
+	stun   []string // STUN servers; empty = NAT traversal off
 
 	mu   sync.Mutex
 	byID map[string]*endpoint
@@ -34,12 +36,15 @@ type endpoints struct {
 type endpoint struct {
 	pb      *pb.TransferEndpoint
 	lease   *dataport.Lease
-	reverse *reversePool // SOURCE + origin DESTINATION
+	reverse *reversePool    // SOURCE + origin DESTINATION
+	udp     *udpEndpoint    // DESTINATION + origin SOURCE, UDP
+	punched *punchedSockets // SOURCE + origin SOURCE, UDP
+	ctx     context.Context // ends when the endpoint closes
 	cancel  context.CancelFunc
 }
 
-func newEndpoints(ports *dataport.Allocator, recv *receiver, t tuning.Tuning) *endpoints {
-	return &endpoints{ports: ports, recv: recv, tuning: t, byID: map[string]*endpoint{}}
+func newEndpoints(ports *dataport.Allocator, recv *receiver, t tuning.Tuning, stunServers []string) *endpoints {
+	return &endpoints{ports: ports, recv: recv, tuning: t, stun: stunServers, byID: map[string]*endpoint{}}
 }
 
 // Prepare creates one endpoint. See pb.TransferEndpoint for the three kinds.
@@ -56,7 +61,7 @@ func (m *endpoints) Prepare(req *pb.PrepareEndpointRequest) (*pb.TransferEndpoin
 		return nil, errors.New("connect_from=destination is only supported for tcp")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	ep := &endpoint{cancel: cancel, pb: &pb.TransferEndpoint{
+	ep := &endpoint{ctx: ctx, cancel: cancel, pb: &pb.TransferEndpoint{
 		EndpointId:        uuid.NewString(),
 		SessionId:         req.GetSessionId(),
 		RouteId:           req.GetRouteId(),
@@ -73,6 +78,8 @@ func (m *endpoints) Prepare(req *pb.PrepareEndpointRequest) (*pb.TransferEndpoin
 		err = m.listenReverse(ep)
 	case req.GetRole() == pb.EndpointRole_ENDPOINT_ROLE_DESTINATION && origin == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION:
 		err = m.dialSource(ctx, ep, req)
+	case req.GetRole() == pb.EndpointRole_ENDPOINT_ROLE_SOURCE && protocol == pb.DataProtocol_DATA_PROTOCOL_UDP:
+		err = m.openPunched(ctx, ep, req)
 	default:
 		err = fmt.Errorf("nothing to prepare for role %s with connect_from %s", req.GetRole(), origin)
 	}
@@ -97,7 +104,8 @@ func (m *endpoints) listenDestination(ctx context.Context, ep *endpoint) error {
 		if err != nil {
 			return err
 		}
-		go newUDPEndpoint(ctx, ep.lease.Readers, ep.pb.Token, m.recv, m.tuning).serve()
+		ep.udp = newUDPEndpoint(ctx, ep.lease.Readers, ep.pb.Token, m.recv, m.tuning)
+		go ep.udp.serve()
 	} else {
 		ep.lease, err = m.ports.AllocateTCP()
 		if err != nil {
@@ -189,6 +197,119 @@ func (m *endpoints) dialSource(ctx context.Context, ep *endpoint, req *pb.Prepar
 	return nil
 }
 
+// openPunched: we are the source of a punched session. Open the session's
+// sockets toward the destination's public address (see punch.go).
+func (m *endpoints) openPunched(ctx context.Context, ep *endpoint, req *pb.PrepareEndpointRequest) error {
+	if len(req.GetToken()) != wire.TokenLen {
+		return errors.New("punched sockets need the destination endpoint's token")
+	}
+	peer, err := net.ResolveUDPAddr("udp4", endpointAddr(req.GetDial()))
+	if err != nil || req.GetDial().GetPort() == 0 {
+		return fmt.Errorf("punched sockets need the destination's public address, got %q: %v", endpointAddr(req.GetDial()), err)
+	}
+	// Enough for this node's default concurrency x parallelism; jobs that need
+	// more grow the set (punchedSockets.ensure).
+	n := int(req.GetConnections())
+	if n == 0 {
+		n = int(m.tuning.Concurrency * m.tuning.Parallelism)
+	}
+	if n > maxPunchSockets {
+		return fmt.Errorf("at most %d punched sockets, got %d", maxPunchSockets, n)
+	}
+	ps, err := openPunchedSockets(m.ports, m.stun, peer, req.GetToken(), n)
+	if err != nil {
+		return err
+	}
+	kctx, cancel := context.WithCancel(ctx)
+	ps.cancel = cancel
+	ps.onPublic = func(all []netip.AddrPort) {
+		m.mu.Lock()
+		ep.pb.Public = dataEndpoints(all)
+		m.mu.Unlock()
+	}
+	go ps.keepalive(kctx)
+	ep.punched = ps
+	ep.pb.Data = proto.Clone(req.GetDial()).(*pb.DataEndpoint)
+	ep.pb.Token = append([]byte(nil), req.GetToken()...)
+	ep.pb.Public = dataEndpoints(ps.publicAddrs())
+	ep.pb.MappingVaries = ps.varies
+	return nil
+}
+
+// Punch opens the NAT/firewall path for an endpoint; see PunchEndpointRequest.
+func (m *endpoints) Punch(ctx context.Context, id string, peers []*pb.DataEndpoint) (*pb.TransferEndpoint, error) {
+	ep := m.get(id)
+	if ep == nil {
+		return nil, fmt.Errorf("endpoint %q: %w", id, ErrNotFound)
+	}
+	switch {
+	case ep.udp != nil:
+		if len(ep.pb.Public) == 0 {
+			public, varies, err := ep.udp.discover(ctx, m.stun)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+			}
+			m.mu.Lock()
+			ep.pb.Public, ep.pb.MappingVaries = dataEndpoints([]netip.AddrPort{public}), varies
+			m.mu.Unlock()
+		}
+		if len(peers) > 0 {
+			addrs := make([]*net.UDPAddr, 0, len(peers))
+			for _, p := range peers {
+				a, err := net.ResolveUDPAddr("udp4", endpointAddr(p))
+				if err != nil {
+					return nil, fmt.Errorf("%w: peer %s: %v", ErrInvalid, endpointAddr(p), err)
+				}
+				addrs = append(addrs, a)
+			}
+			ep.udp.punch(ep.ctx, addrs)
+			slog.Info("punching toward peers", "endpoint_id", id, "session_id", ep.pb.SessionId, "peers", len(addrs))
+		}
+	case ep.punched != nil:
+		if err := ep.punched.probe(ctx, punchProbeTimeout); err != nil {
+			return nil, err
+		}
+		slog.Info("punched path open", "endpoint_id", id, "session_id", ep.pb.SessionId,
+			"peer", ep.punched.peer.String(), "sockets", ep.punched.size())
+	default:
+		return nil, fmt.Errorf("%w: endpoint %q is not a UDP destination or punched sockets", ErrInvalid, id)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return proto2(ep.pb), nil
+}
+
+// ProbePunched checks that a punched endpoint still reaches its destination.
+func (m *endpoints) ProbePunched(ctx context.Context, id string) error {
+	ps, err := m.punchedSockets(id)
+	if err != nil {
+		return err
+	}
+	return ps.probe(ctx, punchProbeTimeout)
+}
+
+func (m *endpoints) punchedSockets(id string) (*punchedSockets, error) {
+	ep := m.get(id)
+	if ep == nil || ep.punched == nil {
+		return nil, fmt.Errorf("%w: punched endpoint %q not found on this node; prepare the route again", ErrNotFound, id)
+	}
+	return ep.punched, nil
+}
+
+func (m *endpoints) get(id string) *endpoint {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.byID[id]
+}
+
+func dataEndpoints(addrs []netip.AddrPort) []*pb.DataEndpoint {
+	out := make([]*pb.DataEndpoint, len(addrs))
+	for i, a := range addrs {
+		out[i] = &pb.DataEndpoint{Host: a.Addr().String(), Port: uint32(a.Port())}
+	}
+	return out
+}
+
 func acceptLoop(ln *net.TCPListener, handle func(net.Conn)) {
 	for {
 		c, err := ln.Accept()
@@ -220,6 +341,9 @@ func (ep *endpoint) close() {
 	ep.cancel()
 	if ep.reverse != nil {
 		ep.reverse.shutdown()
+	}
+	if ep.punched != nil {
+		ep.punched.close()
 	}
 	if ep.lease != nil {
 		_ = ep.lease.Close()

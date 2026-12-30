@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/netip"
 
 	"github.com/jgoldverg/grover/internal/udpwire"
 )
@@ -23,6 +24,19 @@ const (
 	UDPReady      byte = 2 // receiver -> sender: session accepted, send data
 	UDPDone       byte = 3 // receiver -> sender: file complete and synced
 	UDPError      byte = 4 // receiver -> sender: session rejected or failed; body is a message
+
+	// NAT traversal (punched sessions). None of these create state.
+	UDPPunch byte = 5 // either way: opens a NAT/firewall entry toward the peer; dropped on arrival
+	UDPPing  byte = 6 // sender -> receiver: token [16]; answered with PONG if the token matches
+	UDPPong  byte = 7 // receiver -> sender: echoes the PING's key
+	// sender -> receiver: token [16] | count u16 | count x (IPv4 [4] | port u16):
+	// send PUNCH to these addresses. Answered with PUNCHED (same key) if the
+	// token matches.
+	UDPPunchReq byte = 8
+	UDPPunched  byte = 9
+
+	// MaxPunchAddrs keeps a PUNCH_REQ within one 1500-byte Ethernet frame.
+	MaxPunchAddrs = 200
 )
 
 // UDPStart describes one file. The receiver writes into
@@ -133,7 +147,68 @@ func DecodeUDPStart(p []byte) (s UDPStartPacket, ok bool, err error) {
 	return s, true, nil
 }
 
-// EncodeUDPControl builds READY/DONE packets, or ERROR with a message.
+// EncodeUDPPing builds a PING for key carrying token.
+func EncodeUDPPing(key uint32, token []byte) ([]byte, error) {
+	if len(token) != TokenLen {
+		return nil, fmt.Errorf("token must be %d bytes", TokenLen)
+	}
+	return append(appendUDPPrefix(make([]byte, 0, udpPrefixLen+TokenLen), UDPPing, key), token...), nil
+}
+
+// DecodeUDPPing returns the key and token of a PING. ok=false means p is not
+// a well-formed PING.
+func DecodeUDPPing(p []byte) (key uint32, token []byte, ok bool) {
+	kind, key, ok := PeekUDPControl(p)
+	if !ok || kind != UDPPing || len(p) < udpPrefixLen+TokenLen {
+		return 0, nil, false
+	}
+	return key, p[udpPrefixLen : udpPrefixLen+TokenLen], true
+}
+
+// EncodeUDPPunchReq asks the receiver to send PUNCH to each of addrs (IPv4).
+func EncodeUDPPunchReq(key uint32, token []byte, addrs []netip.AddrPort) ([]byte, error) {
+	if len(token) != TokenLen {
+		return nil, fmt.Errorf("token must be %d bytes", TokenLen)
+	}
+	if len(addrs) == 0 || len(addrs) > MaxPunchAddrs {
+		return nil, fmt.Errorf("punch request needs 1-%d addresses, got %d", MaxPunchAddrs, len(addrs))
+	}
+	buf := appendUDPPrefix(make([]byte, 0, udpPrefixLen+TokenLen+2+6*len(addrs)), UDPPunchReq, key)
+	buf = append(buf, token...)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(addrs)))
+	for _, a := range addrs {
+		if !a.Addr().Is4() {
+			return nil, fmt.Errorf("punch request address %s is not IPv4", a)
+		}
+		ip := a.Addr().As4()
+		buf = append(buf, ip[:]...)
+		buf = binary.BigEndian.AppendUint16(buf, a.Port())
+	}
+	return buf, nil
+}
+
+// DecodeUDPPunchReq parses a PUNCH_REQ. ok=false means p is not a well-formed one.
+func DecodeUDPPunchReq(p []byte) (key uint32, token []byte, addrs []netip.AddrPort, ok bool) {
+	kind, key, ok := PeekUDPControl(p)
+	if !ok || kind != UDPPunchReq || len(p) < udpPrefixLen+TokenLen+2 {
+		return 0, nil, nil, false
+	}
+	b := p[udpPrefixLen:]
+	token, b = b[:TokenLen], b[TokenLen:]
+	n := int(binary.BigEndian.Uint16(b))
+	b = b[2:]
+	if n == 0 || n > MaxPunchAddrs || len(b) != 6*n {
+		return 0, nil, nil, false
+	}
+	addrs = make([]netip.AddrPort, n)
+	for i := range addrs {
+		addrs[i] = netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[:4])), binary.BigEndian.Uint16(b[4:]))
+		b = b[6:]
+	}
+	return key, token, addrs, true
+}
+
+// EncodeUDPControl builds READY/DONE/PUNCH/PONG packets, or ERROR with a message.
 func EncodeUDPControl(kind byte, key uint32, msg string) []byte {
 	buf := appendUDPPrefix(nil, kind, key)
 	if kind == UDPError {

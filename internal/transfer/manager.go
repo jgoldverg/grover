@@ -43,6 +43,7 @@ type Options struct {
 	Energy      *energy.RAPLMonitor
 	EnergyEvery time.Duration
 	Sessions    Sessions
+	StunServers []string     // for NAT traversal; empty turns it off
 	Executor    FileExecutor // nil uses the built-in local/TCP/UDP executors
 }
 
@@ -82,7 +83,7 @@ func NewManager(opts Options) (*Manager, error) {
 	}
 	m := &Manager{opts: opts, jobs: map[string]*job{}, stop: make(chan struct{})}
 	m.recv = newReceiver(opts.JobLogDir, opts.Energy)
-	m.endpoints = newEndpoints(opts.Ports, m.recv, opts.Tuning)
+	m.endpoints = newEndpoints(opts.Ports, m.recv, opts.Tuning, opts.StunServers)
 	if opts.Energy != nil && opts.JobLogDir != "" {
 		l, err := openNodeEnergyLog(opts.JobLogDir, opts.Energy)
 		if err != nil {
@@ -119,6 +120,17 @@ func (m *Manager) PrepareEndpoint(req *pb.PrepareEndpointRequest) (*pb.TransferE
 		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	return ep, nil
+}
+
+// PunchEndpoint opens the NAT/firewall path for an endpoint (punch.go).
+func (m *Manager) PunchEndpoint(ctx context.Context, id string, peers []*pb.DataEndpoint) (*pb.TransferEndpoint, error) {
+	return m.endpoints.Punch(ctx, id, peers)
+}
+
+// ProbePunched checks that a punched endpoint on this node still reaches its
+// destination.
+func (m *Manager) ProbePunched(ctx context.Context, id string) error {
+	return m.endpoints.ProbePunched(ctx, id)
 }
 
 func (m *Manager) CloseEndpoint(id string) error {
@@ -161,7 +173,7 @@ func (m *Manager) StartJob(ctx context.Context, req *pb.StartJobRequest) (*pb.Jo
 	m.mu.Unlock()
 
 	if sid := strings.TrimSpace(req.GetSessionId()); sid != "" {
-		if err := m.attachSession(j, sid); err != nil {
+		if err := m.attachSession(ctx, j, sid); err != nil {
 			m.mu.Lock()
 			delete(m.jobs, id)
 			m.mu.Unlock()
@@ -190,7 +202,7 @@ func (m *Manager) StartJob(ctx context.Context, req *pb.StartJobRequest) (*pb.Jo
 	return snap, nil
 }
 
-func (m *Manager) attachSession(j *job, sid string) error {
+func (m *Manager) attachSession(ctx context.Context, j *job, sid string) error {
 	if m.opts.Sessions == nil {
 		return fmt.Errorf("%w: this node has no session store", ErrInvalid)
 	}
@@ -199,6 +211,9 @@ func (m *Manager) attachSession(j *job, sid string) error {
 		return err
 	}
 	t, err := m.targetFor(s)
+	if err == nil && t.punched != nil {
+		err = t.punched.ensure(ctx, int(j.tuning.Concurrency*j.tuning.Parallelism))
+	}
 	if err != nil {
 		m.opts.Sessions.Release(sid, j.id)
 		return err
@@ -222,6 +237,16 @@ func (m *Manager) targetFor(s *pb.RouteSession) (*target, error) {
 		return nil, fmt.Errorf("%w: session %s has no data endpoint", ErrInvalid, s.GetSessionId())
 	}
 	t.data, t.token = s.GetData(), s.GetDestination().GetToken()
+	if id := s.GetSource().GetEndpointId(); id != "" && t.protocol == pb.DataProtocol_DATA_PROTOCOL_UDP {
+		ps, err := m.endpoints.punchedSockets(id)
+		if err != nil {
+			return nil, err
+		}
+		if err := ps.err(); err != nil {
+			return nil, err
+		}
+		t.punched = ps
+	}
 	if t.protocol == pb.DataProtocol_DATA_PROTOCOL_TCP {
 		t.conns = newDialPool(t.data, t.token)
 	}
@@ -381,6 +406,19 @@ func (m *Manager) TuneJob(id string, t tuning.Tuning) (*pb.Job, error) {
 	j := m.lookup(id)
 	if j == nil {
 		return nil, fmt.Errorf("job %q: %w", id, ErrNotFound)
+	}
+	// A punched session first opens and punches the sockets the new tuning
+	// needs, so files never wait for sockets that do not exist.
+	j.mu.Lock()
+	merged, target := j.tuning.Merge(t), j.target
+	j.mu.Unlock()
+	if target != nil && target.punched != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), growTimeout)
+		err := target.punched.ensure(ctx, int(merged.Concurrency*merged.Parallelism))
+		cancel()
+		if err != nil {
+			return nil, err
+		}
 	}
 	j.mu.Lock()
 	j.tuning = j.tuning.Merge(t)

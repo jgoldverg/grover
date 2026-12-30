@@ -5,6 +5,7 @@
 package dataport
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -172,6 +173,27 @@ func (a *Allocator) AdvertiseHost() string { return a.opts.AdvertiseHost }
 
 // Endpoint returns the advertised host and port.
 func (l *Lease) Endpoint() (string, uint32) { return l.AdvertiseHost, uint32(l.Port) }
+
+// ConnectUDP replaces a single unconnected UDP socket with one bound to the
+// same local address and connected to raddr. The port stays leased throughout.
+// A NAT keys its mapping on the local address and port, not on the socket, so
+// the new socket keeps the public address the old one was seen from (for
+// example by STUN, which a connected socket could not have asked).
+func (l *Lease) ConnectUDP(raddr *net.UDPAddr) error {
+	if l.UDP == nil || len(l.Readers) > 1 {
+		return errors.New("connect: lease is not a single UDP socket")
+	}
+	laddr := l.UDP.LocalAddr().(*net.UDPAddr)
+	if err := l.UDP.Close(); err != nil {
+		return err
+	}
+	conn, err := net.DialUDP("udp", &net.UDPAddr{IP: laddr.IP, Port: laddr.Port}, raddr)
+	if err != nil {
+		return fmt.Errorf("rebind %s to connect to %s: %w", laddr, raddr, err)
+	}
+	l.UDP, l.Readers = conn, []*net.UDPConn{conn}
+	return nil
+}
 
 // Close releases the socket and its port. Safe to call more than once.
 func (l *Lease) Close() error {

@@ -121,3 +121,40 @@ func TestSharedUDPLease(t *testing.T) {
 		t.Fatalf("ephemeral port got %d sockets", len(e.Readers))
 	}
 }
+
+func TestConnectUDPKeepsPort(t *testing.T) {
+	a, err := New(Options{BindHost: "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := a.AllocateUDP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if err := l.ConnectUDP(peer.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.UDP.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	_, from, err := peer.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if from.Port != l.Port {
+		t.Fatalf("connected socket sends from port %d, lease is %d", from.Port, l.Port)
+	}
+	if len(l.Readers) != 1 || l.Readers[0] != l.UDP {
+		t.Fatal("readers not updated")
+	}
+	if err := l.ConnectUDP(peer.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal("reconnecting a connected lease should work too:", err)
+	}
+}

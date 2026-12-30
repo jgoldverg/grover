@@ -413,7 +413,7 @@ func (s *sender) readAck(deadline time.Time, polling bool) (ok bool, err error) 
 	if err != nil {
 		return false, err
 	}
-	if _, err := s.ack.Decode(s.ackBuf[:n]); err != nil || s.ack.StreamID != s.cfg.StreamID {
+	if _, err := s.ack.Decode(s.ackBuf[:n]); err != nil || s.ack.SessionID != s.cfg.SessionKey || s.ack.StreamID != s.cfg.StreamID {
 		return false, nil
 	}
 	s.cfg.Collector.ObserveAckIn(n)

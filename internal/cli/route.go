@@ -125,6 +125,7 @@ func routePrepare(a *app) *cobra.Command {
 	var from string
 	var protocols []string
 	var connections uint32
+	var punch bool
 	cmd := &cobra.Command{
 		Use:   "prepare <route>",
 		Short: "Open a route ahead of time (both directions unless --from is given)",
@@ -161,7 +162,7 @@ func routePrepare(a *app) *cobra.Command {
 					if err != nil {
 						return err
 					}
-					spec.Connections = connections
+					spec.Connections, spec.Punch = connections, punch
 					s, err := orchestrate.Acquire(ctx, a.pool, spec)
 					if err != nil {
 						return err
@@ -179,6 +180,7 @@ func routePrepare(a *app) *cobra.Command {
 	cmd.Flags().StringVar(&from, "from", "", "only the direction sending from this node")
 	cmd.Flags().StringSliceVar(&protocols, "protocol", []string{"tcp"}, "tcp, udp, or tcp,udp")
 	cmd.Flags().Uint32Var(&connections, "connections", 0, "connections kept open when the receiver dials (default 16)")
+	cmd.Flags().BoolVar(&punch, "punch", false, "open UDP paths with NAT traversal even if a direct address works (needs --protocol udp, no relays)")
 	return cmd
 }
 

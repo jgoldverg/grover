@@ -91,3 +91,32 @@ func TestClientSaveLoadRoundTrip(t *testing.T) {
 		t.Fatalf("round trip: %+v", out)
 	}
 }
+
+func TestLoadServerStunServers(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		body string
+		want []string
+	}{
+		{"port = 23000\n", DefaultStunServers()},
+		{"stun_servers = [\"stun.example.org:3478\"]\n", []string{"stun.example.org:3478"}},
+		{"stun_servers = []\n", []string{}},
+	} {
+		path := filepath.Join(dir, "server.toml")
+		if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadServer(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.StunServers) != len(tc.want) {
+			t.Fatalf("%q: stun_servers = %v, want %v", tc.body, cfg.StunServers, tc.want)
+		}
+		for i := range tc.want {
+			if cfg.StunServers[i] != tc.want[i] {
+				t.Fatalf("%q: stun_servers = %v, want %v", tc.body, cfg.StunServers, tc.want)
+			}
+		}
+	}
+}

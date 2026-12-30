@@ -73,13 +73,19 @@ message Stats {
 // ---------------------------------------------------------------- nodes
 
 message NodeInfo {
-  // Configured override; when set it is the only address peers may dial.
+  // Configured address peers may dial, tried after shared-subnet addresses.
   string data_advertise_host = 1;
   // Addresses data sockets are reachable on, as CIDR (e.g. 192.168.100.1/30).
   repeated string data_prefixes = 2;
 }
 
-message ProbeRequest { DataProtocol protocol = 1; DataEndpoint target = 2; }
+message ProbeRequest {
+  DataProtocol protocol = 1;
+  DataEndpoint target = 2;
+  // Instead of target: check that every socket of this node's punched endpoint
+  // (SOURCE + origin SOURCE + UDP) still reaches its destination.
+  string endpoint_id = 3;
+}
 
 service NodeControl {
   rpc GetInfo(Empty) returns (NodeInfo);
@@ -160,6 +166,8 @@ enum EndpointRole {
 //   DESTINATION + origin SOURCE:      listener at `data`; senders dial it.
 //   SOURCE + origin DESTINATION:      listener at `data`; the destination dials it.
 //   DESTINATION + origin DESTINATION: dials `data` and keeps a connection pool open.
+//   SOURCE + origin SOURCE (UDP):     punched sockets for NAT traversal, connected
+//                                     to the destination's public address `data`.
 // Every data connection/stream must present `token`.
 message TransferEndpoint {
   string endpoint_id = 1;
@@ -171,6 +179,13 @@ message TransferEndpoint {
   DataEndpoint data = 7;
   bytes token = 8;
   int64 created_at_unix_nano = 9;
+  // NAT traversal. The public addresses STUN servers saw this endpoint's
+  // sockets at: one for a destination's data port (after PunchEndpoint), one
+  // per socket for punched sockets.
+  repeated DataEndpoint public = 10;
+  // STUN servers saw different public addresses for one socket: the NAT maps
+  // per destination (symmetric NAT), so a peer may see yet another address.
+  bool mapping_varies = 11;
 }
 
 message Hop {
@@ -191,7 +206,7 @@ message RouteSession {
   ConnectionOrigin connect_from = 4;
   string source_control = 5;
   string destination_control = 6;
-  TransferEndpoint source = 7;      // set when connect_from = DESTINATION
+  TransferEndpoint source = 7;      // connect_from = DESTINATION, or punched sockets
   TransferEndpoint destination = 8;
   repeated Hop hops = 9;
   DataEndpoint data = 10;           // where the source sends (origin SOURCE)
@@ -219,14 +234,27 @@ message PrepareEndpointRequest {
   EndpointRole role = 3;
   DataProtocol protocol = 4;
   ConnectionOrigin connect_from = 5;
-  // DESTINATION + origin DESTINATION only: where to dial, the token the
-  // source listener expects, and how many connections to keep open.
+  // DESTINATION + origin DESTINATION: where to dial, the token the source
+  // listener expects, and how many connections to keep open.
+  // SOURCE + origin SOURCE (UDP, punched): the destination's public data
+  // address, its token, and how many data sockets to open first (0 = this
+  // node's concurrency x parallelism; jobs that need more add sockets).
   DataEndpoint dial = 6;
   bytes token = 7;
   uint32 connections = 8;
 }
 
 message EndpointRef { string endpoint_id = 1; }
+
+// PunchEndpointRequest opens the NAT/firewall path for an endpoint.
+//   Destination UDP endpoint: learn its public address (STUN) and, with
+//   peers, send PUNCH packets from the data port to each of them.
+//   Punched sockets: wait until every socket gets a PONG from the destination.
+//   peers is unused.
+message PunchEndpointRequest {
+  string endpoint_id = 1;
+  repeated DataEndpoint peers = 2;
+}
 
 message StreamState {
   uint32 stream_id = 1;
@@ -362,6 +390,7 @@ message DeletePathRequest { string path = 1; }
 service TransferControl {
   rpc PrepareEndpoint(PrepareEndpointRequest) returns (TransferEndpoint);
   rpc CloseEndpoint(EndpointRef) returns (Empty);
+  rpc PunchEndpoint(PunchEndpointRequest) returns (TransferEndpoint);
   rpc StartJob(StartJobRequest) returns (Job);
   rpc GetJob(GetJobRequest) returns (Job);
   rpc ListJobs(ListJobsRequest) returns (JobList);

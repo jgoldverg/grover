@@ -56,7 +56,7 @@ func New(cfg config.Server, monitor *energy.RAPLMonitor) (*Server, error) {
 	}
 	sessions := session.NewStore()
 	transfers, err := transfer.NewManager(transfer.Options{
-		Ports: ports, Tuning: cfg.Tuning, JobLogDir: cfg.JobLogDir, Sessions: sessions,
+		Ports: ports, Tuning: cfg.Tuning, JobLogDir: cfg.JobLogDir, Sessions: sessions, StunServers: cfg.StunServers,
 		Energy: monitor, EnergyEvery: time.Duration(cfg.EnergySampleMs) * time.Millisecond,
 	})
 	if err != nil {

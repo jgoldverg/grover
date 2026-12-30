@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jgoldverg/grover/internal/pb"
+	"github.com/jgoldverg/grover/internal/stun"
 	"github.com/jgoldverg/grover/internal/tuning"
 	"github.com/jgoldverg/grover/internal/udpdataplane"
 	"github.com/jgoldverg/grover/internal/udpwire"
@@ -41,6 +42,7 @@ type udpEndpoint struct {
 	mu       sync.RWMutex // sessions and finished; readers only read sessions
 	sessions map[uint32]*udpSession
 	finished map[uint32]udpFinished
+	stun     stun.Pending // replies to STUN requests sent from this port
 }
 
 // udpSession is one file's streams. The map is fixed at START, so the reader
@@ -141,11 +143,11 @@ func (e *udpEndpoint) dispatch(buf *[]byte, n int, addr *net.UDPAddr) bool {
 		s := e.sessions[key]
 		e.mu.RUnlock()
 		if s == nil {
-			return false
+			return e.unknown(p)
 		}
 		ch := s.streams[stream]
 		if ch == nil {
-			return false
+			return e.unknown(p)
 		}
 		select {
 		case ch <- udpPacket{buf: buf, n: n, addr: addr}:
@@ -157,6 +159,9 @@ func (e *udpEndpoint) dispatch(buf *[]byte, n int, addr *net.UDPAddr) bool {
 	}
 	start, ok, err := wire.DecodeUDPStart(p)
 	if !ok {
+		if _, _, control := wire.PeekUDPControl(p); control {
+			e.handleNAT(p, addr)
+		}
 		return false
 	}
 	if err != nil {
@@ -164,6 +169,16 @@ func (e *udpEndpoint) dispatch(buf *[]byte, n int, addr *net.UDPAddr) bool {
 		return false
 	}
 	e.handleStart(start, addr)
+	return false
+}
+
+// unknown handles a datagram that looks like data but belongs to no session.
+// A STUN Binding success starts with the same two bytes as a data packet, so
+// replies to e.discover end up here; known sessions never pay for the check.
+func (e *udpEndpoint) unknown(p []byte) bool {
+	if stun.Is(p) {
+		e.stun.Deliver(p)
+	}
 	return false
 }
 
