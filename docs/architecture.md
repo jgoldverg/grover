@@ -104,6 +104,20 @@ on every socket (`ProbeRequest.endpoint_id`) and replaces dead ones. With two
 STUN servers, an endpoint whose servers saw different addresses reports
 `mapping_varies` (symmetric NAT), and a failed punch names it.
 
+### A destination checking in with its last relay
+
+If a relay cannot reach the destination over UDP (`createForward`), the forward
+is created with `egress_from_receiver`: its sending socket is bound from the
+data port range and not connected, and the relay makes up a 16-byte secret
+(`Forward.check_in`, `check_in_secret`). The CLI passes both to the destination
+(`TransferControl.CheckIn`), whose data port then sends check-in packets
+(`"GRVRUDP2"`, kind 10, key 0, secret) to the relay at once, every 200 ms for
+3 s, then every 15 s. The relay sends to the source address of the latest
+check-in carrying the secret, drops other check-ins (counted as errors) and
+packets from any other address, and forwards no check-in. The hop is recorded
+with `method = "check-in"`; the end-to-end probe from the source proves it.
+For TCP the same route has the destination dial (connect-from destination).
+
 Endpoints and forwards have no TTL. They live until `route close`, which deletes
 the session record first (refused while a job is running), then the forwards,
 then the endpoints. Everything is in memory, so a groverd restart drops its

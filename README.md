@@ -161,14 +161,27 @@ node's default" (from groverd's config or flags).
 ### Schedules (GreenTransferScheduler)
 
 ```sh
-grover schedule run schedule.csv --route-key tacc_buff --destination buff:/scratch/grover
-grover schedule run schedule.csv --route-key tacc_buff --destination buff:/scratch/grover --time-scale 0 --limit 5 --dry-run
+grover schedule run plan.csv --run-dir runs/agmilp-1 --dry-run   # check routes and nodes first
+grover schedule run plan.csv --run-dir runs/agmilp-1             # real time; run it in tmux
+grover schedule results runs/agmilp-1                            # + each node's energy per row
 ```
 
-Each row becomes a synthetic transfer of `allocated_bytes` over the route,
-sent from its other end. Rows are grouped into slots by `forecast_id × slot_duration_seconds`,
-and `flow_count` sets streams per file. Output is deleted after each row unless
-`--keep-data` is set.
+`schedule run` executes every row at its `start_time_utc`, one at a time: a
+synthetic transfer of `allocated_bytes` with `flow_count` streams from
+`source_node` to `destination_node`, over the Grover route named by the row's
+`route` (create routes with those names, e.g. `tacc_buff`, `slc_uc_buff`). TCP
+by default (`--protocol udp` otherwise); the destination stores nothing unless
+`--destination-dir` is set. A row that cannot start on time starts as soon as
+it can, with its delay recorded. The run directory holds `manifest.json` and
+`results.jsonl` (planned and actual times, Grover job, bytes, state per row);
+the same command resumes a stopped run without repeating rows.
+
+`schedule results` reads every node's recorded power over each row (source,
+relays, destination) and writes `results.csv`: per role `total_j` (over the job
+and `--tail`), `baseline_w` (average power over `--baseline` before it) and
+`delta_j` (total minus baseline: the energy above idle), next to the schedule's
+own columns (prefixed `planned_`). Raw samples go to `power/<node>.csv`.
+Energy nodes sample every 100 ms when deployed with `scripts/deploy.py`.
 
 Queued one-off transfers: `grover schedule add <route> <src>... <dst> --in 30m`,
 `grover schedule list`, and `grover schedule run-pending --watch`.
