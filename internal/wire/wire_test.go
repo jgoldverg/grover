@@ -151,3 +151,27 @@ func TestUDPPunchReq(t *testing.T) {
 		t.Fatal("IPv6 address accepted")
 	}
 }
+
+func TestUDPCheckIn(t *testing.T) {
+	secret := NewToken()
+	p, err := EncodeUDPCheckIn(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p) != 29 || string(p[:8]) != "GRVRUDP2" || p[8] != UDPCheckIn {
+		t.Fatalf("check-in packet % x", p)
+	}
+	got, ok := DecodeUDPCheckIn(p)
+	if !ok || !TokenEqual(got, secret) {
+		t.Fatal("check-in does not decode")
+	}
+	if _, ok := DecodeUDPCheckIn(p[:28]); ok {
+		t.Fatal("short check-in decoded")
+	}
+	if _, ok := DecodeUDPCheckIn(append(p, 0)); ok {
+		t.Fatal("long check-in decoded")
+	}
+	if _, err := EncodeUDPCheckIn(secret[:4]); err == nil {
+		t.Fatal("short secret accepted")
+	}
+}

@@ -113,3 +113,48 @@ func TestKeepaliveNoticesLostPath(t *testing.T) {
 		t.Fatal("a lost session still lends sockets")
 	}
 }
+
+// A node behind a floating IP is offered at advertised-address:local-port as
+// well as where STUN saw it, without repeats.
+func TestPunchAddressesIncludeAdvertised(t *testing.T) {
+	ports, err := dataport.New(dataport.Options{BindHost: "127.0.0.1", AdvertiseHost: "203.0.113.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := ports.AllocateUDP()
+	b, _ := ports.AllocateUDP()
+	defer a.Close()
+	defer b.Close()
+	ps := &punchedSockets{ports: ports}
+	stunA := netip.MustParseAddrPort("203.0.113.5:61000")                           // NAT changed a's port
+	stunB := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.5"), uint16(b.Port)) // b kept its port
+	got := ps.withAdvertised([]*dataport.Lease{a, b}, []netip.AddrPort{stunA, stunB})
+	want := []netip.AddrPort{stunA, stunB, netip.AddrPortFrom(netip.MustParseAddr("203.0.113.5"), uint16(a.Port))}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	noAdvertise, _ := dataport.New(dataport.Options{BindHost: "127.0.0.1"})
+	if out := (&punchedSockets{ports: noAdvertise}).withAdvertised([]*dataport.Lease{a}, []netip.AddrPort{stunA}); len(out) != 1 {
+		t.Fatalf("without an advertised address only STUN's: %v", out)
+	}
+}
+
+func TestSocketsNeeded(t *testing.T) {
+	for _, c := range []struct {
+		conc, par uint32
+		files, want int
+	}{
+		{4, 8, 1, 8},    // one file uses only its own streams
+		{4, 8, 3, 24},   // three files in flight
+		{4, 8, 100, 32}, // many files: concurrency x parallelism
+	} {
+		if got := socketsNeeded(tuning.Tuning{Concurrency: c.conc, Parallelism: c.par}, c.files); got != c.want {
+			t.Fatalf("%+v: got %d, want %d", c, got, c.want)
+		}
+	}
+}

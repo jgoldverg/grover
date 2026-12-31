@@ -11,6 +11,7 @@ import (
 
 	"github.com/jgoldverg/grover/internal/client"
 	"github.com/jgoldverg/grover/internal/config"
+	"github.com/jgoldverg/grover/internal/energy"
 	"github.com/jgoldverg/grover/internal/pb"
 	"github.com/jgoldverg/grover/internal/server"
 )
@@ -91,6 +92,12 @@ type cliEnv struct {
 
 func startNodes(t *testing.T, n int) *cliEnv {
 	t.Helper()
+	return startNodesWith(t, n, nil)
+}
+
+// startNodesWith starts n nodes; monitor (may be nil) is their RAPL monitor.
+func startNodesWith(t *testing.T, n int, monitor *energy.RAPLMonitor) *cliEnv {
+	t.Helper()
 	env := &cliEnv{t: t, cfgPath: filepath.Join(t.TempDir(), "cli.toml")}
 	for i := 0; i < n; i++ {
 		cfg := config.DefaultServer()
@@ -98,7 +105,7 @@ func startNodes(t *testing.T, n int) *cliEnv {
 		cfg.DataBindHost, cfg.DataAdvertiseHost = "127.0.0.1", "127.0.0.1"
 		cfg.JobLogDir = t.TempDir()
 		cfg.RouteStoreFile = filepath.Join(t.TempDir(), "routes.json")
-		srv, err := server.New(cfg, nil)
+		srv, err := server.New(cfg, monitor)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -234,9 +241,9 @@ func TestCLIEndToEnd(t *testing.T) {
 	env.must("transfer", "--route", "nat", "src:synthetic://1000/in.bin", "dst:"+dstDir+"/nat")
 	env.must("transfer", "--route", "nat", "dst:synthetic://1000/out.bin", "src:"+dstDir+"/nat")
 	env.must("transfer", "--route", "nat", "--protocol", "udp", "dst:synthetic://1000/udp.bin", "src:"+dstDir+"/nat")
-	if _, err := env.run("transfer", "--route", "nat", "--protocol", "udp", "src:synthetic://1/x", "dst:"+dstDir); err == nil || !strings.Contains(err.Error(), "use tcp") {
-		t.Fatalf("udp toward the dialing node should be refused clearly, got %v", err)
-	}
+	// UDP toward the node that dials is sent by the source; the hop into it is
+	// opened by NAT traversal when it cannot be reached (here it can).
+	env.must("transfer", "--route", "nat", "--protocol", "udp", "src:synthetic://1000/udp-in.bin", "dst:"+dstDir+"/nat")
 
 	// Queued transfers and CSV schedules run over routes too.
 	queue := filepath.Join(t.TempDir(), "queue.json")
@@ -371,10 +378,82 @@ func TestRoutesLiveOnTheirNodes(t *testing.T) {
 	if out := env.must("route", "status", "ab"); !strings.Contains(out, "all nodes up") {
 		t.Fatalf("lookup by name:\n%s", out)
 	}
+	if out := env.must("route", "list"); !strings.Contains(out, "nothing open") {
+		t.Fatalf("route list before prepare:\n%s", out)
+	}
+	env.must("route", "prepare", "ab", "--protocol", "udp")
+	if out := env.must("route", "list"); !strings.Contains(out, "udp direct both ways") {
+		t.Fatalf("route list should show the open sessions:\n%s", out)
+	}
+	env.must("route", "prepare", "ab", "--protocol", "tcp", "--from", "a")
+	if out := env.must("route", "list"); !strings.Contains(out, "tcp direct a -> b only; udp direct both ways") {
+		t.Fatalf("route list with one direction open:\n%s", out)
+	}
+	env.must("route", "close", "ab")
 	if out := env.must("route", "delete", "ab"); !strings.Contains(out, "from 2 node(s)") {
 		t.Fatalf("route delete:\n%s", out)
 	}
 	if held(env.nodes[0]) || held(env.nodes[1]) {
 		t.Fatal("route ab should be gone from both ends")
+	}
+}
+
+func TestChartLines(t *testing.T) {
+	rows := chartLines([]float64{100, 150, 200}, 100, 200)
+	if len(rows) != chartRows {
+		t.Fatalf("%d rows", len(rows))
+	}
+	col := func(c int) string {
+		var b strings.Builder
+		for _, r := range rows {
+			b.WriteRune([]rune(r)[c])
+		}
+		return b.String()
+	}
+	if col(0) != "   ▁" || col(1) != "  ██" || col(2) != "████" {
+		t.Fatalf("columns %q %q %q", col(0), col(1), col(2))
+	}
+	if flat := chartLines([]float64{5, 5}, 5, 5); flat[0] != "██" {
+		t.Fatalf("a flat line should fill the chart: %q", flat)
+	}
+}
+
+func TestEnergyWatch(t *testing.T) {
+	root := t.TempDir()
+	pkg := filepath.Join(root, "intel-rapl:0")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for f, v := range map[string]string{"name": "package-0", "energy_uj": "1000", "max_energy_range_uj": "262143328850"} {
+		if err := os.WriteFile(filepath.Join(pkg, f), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	monitor, err := energy.NewRAPLMonitor(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withRAPL := startNodesWith(t, 1, monitor)
+	without := startNodes(t, 1)
+	env := withRAPL
+	env.must("profile", "set", "metal", "--server", withRAPL.nodes[0], "--insecure-control")
+	env.must("profile", "set", "mac", "--server", without.nodes[0], "--insecure-control")
+
+	out := env.must("--json", "energy", "watch", "metal", "mac", "--interval", "200ms", "--samples", "2")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	samples := 0
+	for _, l := range lines {
+		if strings.HasPrefix(l, "{") {
+			samples++
+			if !strings.Contains(l, `"node":"metal"`) || !strings.Contains(l, `"total_watts"`) || !strings.Contains(l, `"pkg"`) {
+				t.Fatalf("sample line: %s", l)
+			}
+		}
+	}
+	if samples != 2 {
+		t.Fatalf("want 2 samples from metal:\n%s", out)
+	}
+	if !strings.Contains(out, "mac: energy monitoring is off") {
+		t.Fatalf("a node without RAPL should say so:\n%s", out)
 	}
 }

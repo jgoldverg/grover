@@ -7,16 +7,28 @@ ssh config it names: whatever reserved them (the testbed tooling in
 
     scripts/deploy.py --inventory ~/testbeds/runs/far/inventory.json \\
         --route tacc-uc=tacc,uc --route tacc-utah-via-uc=tacc,uc,utah1
+    scripts/deploy.py --inventory a/inventory.json --inventory b/inventory.json --no-routes
 
-Without --route, every pair of nodes gets a direct route named <a>-<b>.
+Several --inventory are deployed in one run: one build, every node installed
+at once, node names unique across them. Without --route, every pair of nodes
+within each inventory gets a direct route named <a>-<b>; --route routes may
+span inventories; --no-routes saves none. Routes live on their nodes and
+survive groverd restarts, so a redeploy rarely needs them again.
 
 Every node gets the same binary, flags and service. Nothing here knows which
 node is a source, destination or relay: that is per route, and groverd picks
 data addresses per hop. Per node, from the inventory:
   public_address           --data-advertise-host (tried after shared subnets)
-  requested.energy         --energy-monitor; needs hardware.bare_metal and
+  requested.energy         energy must be on: needs hardware.bare_metal and
                            hardware.rapl.readable (the inventory's measured
                            facts), or this stops before installing anything
+
+Energy monitoring is on wherever a bare-metal Linux node has RAPL counters,
+asked for or not. Testbed accounts (passwordless sudo) get a system service
+that loads the driver and opens the counters at every start. Personal
+machines (sudo with a password) get groverd in a tmux session from
+~/grover/bin, and, once, a root setup over ssh -t (sudo asks for the
+password) that opens the counters at every boot. macOS has no RAPL.
 
 Python 3 standard library only.
 """
@@ -33,6 +45,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CONTROL_PORT = 22444
 DATA_PORTS = (30000, 30199)
 LINUX_BIN = ROOT / "bin/linux-amd64"
+LAUNCHD_LABEL = "org.grover.groverd"
 INVENTORY_VERSION = 1
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
 
@@ -132,6 +145,73 @@ journalctl -u groverd -n 20 --no-pager >&2; exit 1
 """
 
 
+def groverd_args(home, energy=False, advertise=""):
+    """groverd's flags, the same on every node; home is how the service
+    manager spells the account's home directory."""
+    args = ["--control-host", "127.0.0.1", "--port", str(CONTROL_PORT), "--insecure-control",
+            "--data-port-min", str(DATA_PORTS[0]), "--data-port-max", str(DATA_PORTS[1]),
+            "--udp-read-buffer", "134217728", "--udp-write-buffer", "134217728",
+            "--job-log-dir", f"{home}/grover-jobs", "--route-store-file", f"{home}/.grover/routes.json",
+            "--pprof", "127.0.0.1:6060"]
+    if energy:
+        args.append("--energy-monitor")
+    if advertise:
+        args += ["--data-advertise-host", advertise]
+    return args
+
+
+# A personal machine's config, written only when it has none: the same
+# control and data settings as the testbed service's flags.
+HOME_CONFIG = f"""port = {CONTROL_PORT}
+control_host = "127.0.0.1"     # reached over ssh
+insecure_control = true
+data_bind_host = "0.0.0.0"
+data_port_min = {DATA_PORTS[0]}
+data_port_max = {DATA_PORTS[1]}
+job_log_dir = "~/.grover/jobs"
+route_store_file = "~/.grover/routes.json"
+"""
+
+
+def home_install_script(energy=False):
+    """A personal machine (no passwordless sudo; Linux or macOS): the binaries
+    go to ~/grover/bin and groverd runs in a tmux session named groverd, with
+    ~/.grover/server_config.toml, the same command on every such machine."""
+    return f"""
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"   # tmux from Homebrew on macOS
+command -v tmux >/dev/null || {{ echo "tmux is not installed here" >&2; exit 1; }}
+# Services an earlier deploy may have left: they would hold the port.
+if [ "$(uname -s)" = Darwin ]; then
+  launchctl bootout "gui/$(id -u)/{LAUNCHD_LABEL}" 2>/dev/null || true
+  rm -f ~/Library/LaunchAgents/{LAUNCHD_LABEL}.plist
+elif systemctl --user cat groverd >/dev/null 2>&1; then
+  systemctl --user disable --now groverd >/dev/null 2>&1 || true
+  rm -f ~/.config/systemd/user/groverd.service
+  systemctl --user daemon-reload || true
+fi
+tmux kill-session -t groverd 2>/dev/null || true
+sleep 1
+if pgrep -x groverd >/dev/null; then
+  echo "groverd is already running outside the groverd tmux session (stop it first): $(pgrep -lx groverd || pgrep -ax groverd)" >&2; exit 1
+fi
+mkdir -p "$HOME/grover/bin" "$HOME/.grover"
+install -m 0755 ~/.grover-deploy/grover ~/.grover-deploy/groverd "$HOME/grover/bin/"
+if [ ! -f "$HOME/.grover/server_config.toml" ]; then
+  cat > "$HOME/.grover/server_config.toml" <<'GROVER_EOF'
+{HOME_CONFIG}GROVER_EOF
+  echo "note: wrote $HOME/.grover/server_config.toml"
+fi
+tmux new-session -d -s groverd "$HOME/grover/bin/groverd --config $HOME/.grover/server_config.toml{' --energy-monitor' if energy else ''} 2>&1 | tee -a $HOME/.grover/groverd.log"
+for _ in $(seq 20); do
+  if bash -c '</dev/tcp/127.0.0.1/{CONTROL_PORT}' 2>/dev/null; then
+    echo "note: running in tmux; attach with: tmux attach -t groverd"; exit 0
+  fi
+  sleep 0.5
+done
+tail -20 "$HOME/.grover/groverd.log" >&2; exit 1
+"""
+
+
 # ---------------------------------------------------------------- inventory
 
 def load_inventory(path):
@@ -217,36 +297,155 @@ def ssh_hosts(config):
 
 # ---------------------------------------------------------------- steps
 
-def build():
-    # A stray vendor/ directory must not change what gets built.
-    run("make", "-s", "build", "linux", "install", cwd=ROOT, env={**os.environ, "GOFLAGS": "-mod=readonly"})
+# What each node is: OS, CPU architecture, whether sudo works without a
+# password (testbed accounts) or not (a personal machine), whether it is a VM,
+# and its RAPL energy counters: readable by the user, root-only, a driver that
+# is not loaded yet, or none (macOS, many VMs).
+PROBE = r"""os=$(uname -s); arch=$(uname -m)
+sudo=nosudo; sudo -n true 2>/dev/null && sudo=sudo
+# systemd-detect-virt prints "none" and exits 1 on bare metal.
+virt=none; command -v systemd-detect-virt >/dev/null && virt=$(systemd-detect-virt 2>/dev/null || true)
+[ -n "$virt" ] || virt=none
+rapl=none
+if [ "$os" = Linux ]; then
+  if ls -d /sys/class/powercap/intel-rapl:* >/dev/null 2>&1; then
+    if cat /sys/class/powercap/intel-rapl:0/energy_uj >/dev/null 2>&1; then rapl=readable; else rapl=root; fi
+  elif modinfo intel_rapl_msr >/dev/null 2>&1 || [ -e "/lib/modules/$(uname -r)/kernel/drivers/powercap" ]; then
+    rapl=module
+  fi
+fi
+echo "$os $arch $sudo $virt $rapl"
+"""
+GOOS = {"Linux": "linux", "Darwin": "darwin"}
+GOARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+
+# Run once as root on a machine without passwordless sudo, so its own account
+# can read RAPL: load the driver at every boot, and make the counters readable
+# at every boot (tmpfiles.d). No single quotes: it is passed inside them.
+RAPL_ROOT_SETUP = (
+    "set -e; echo intel_rapl_msr > /etc/modules-load.d/grover-rapl.conf; modprobe intel_rapl_msr || true; "
+    'echo "z /sys/class/powercap/intel-rapl*/energy_uj 0444 - - -" > /etc/tmpfiles.d/grover-rapl.conf; '
+    'echo "z /sys/class/powercap/intel-rapl*/intel-rapl*/energy_uj 0444 - - -" >> /etc/tmpfiles.d/grover-rapl.conf; '
+    "systemd-tmpfiles --create /etc/tmpfiles.d/grover-rapl.conf")
 
 
-def install(config, name, node, energy):
-    """Copy the binaries to one node and install the service there."""
+def probe(config, name):
+    """(goos, goarch, has passwordless sudo, virtualization, rapl) of a node."""
+    answer = on_node(config, name, PROBE).stdout.strip()
+    words = answer.split()
+    if len(words) != 5 or words[0] not in GOOS or words[1] not in GOARCH:
+        raise RuntimeError(f"unsupported platform or unexpected probe answer: {answer!r}")
+    return GOOS[words[0]], GOARCH[words[1]], words[2] == "sudo", words[3], words[4]
+
+
+def energy_plan(platforms, required):
+    """Which nodes get energy monitoring: every bare-metal node with RAPL
+    (a VM's counters measure its whole host). Returns (on, need_root_setup):
+    nodes without passwordless sudo whose counters root must open once. A
+    node in required without RAPL is an error."""
+    on, setup, problems = set(), [], []
+    for name, (goos, _, sudo, virt, rapl) in sorted(platforms.items()):
+        available = rapl != "none" and virt == "none"
+        if not available:
+            if name in required:
+                problems.append(f"{name}: no RAPL counters" + (f" ({virt} VM)" if virt != "none" else ""))
+            continue
+        on.add(name)
+        if not sudo and rapl != "readable":
+            setup.append(name)
+    if problems:
+        raise RuntimeError("energy monitoring asked for but unavailable:\n  " + "\n  ".join(problems))
+    return on, setup
+
+
+def open_rapl(config, name):
+    """The one-time root setup on a machine without passwordless sudo: ssh
+    with a terminal, so sudo asks for the password here."""
+    if not sys.stdin.isatty():
+        raise RuntimeError(f"{name}: RAPL needs a one-time root setup, and sudo there needs a password; run deploy "
+                           f"from a terminal, or on {name}: sudo sh -c '{RAPL_ROOT_SETUP}'")
+    print(f"{name}: RAPL counters are root-only; setting them up once (sudo asks for your password on {name})", flush=True)
+    run("ssh", "-t", "-F", config, name, f"sudo sh -c '{RAPL_ROOT_SETUP}'")
+
+
+def bin_dir(goos, goarch):
+    return ROOT / f"bin/{goos}-{goarch}"
+
+
+def build(platforms=()):
+    """The local CLI and linux/amd64 nodes always; other node platforms as
+    needed. A stray vendor/ directory must not change what gets built."""
+    env = {**os.environ, "GOFLAGS": "-mod=readonly"}
+    run("make", "-s", "build", "linux", "install", cwd=ROOT, env=env)
+    for goos, goarch in sorted(set(platforms) - {("linux", "amd64")}):
+        for cmd in ("grover", "groverd"):
+            # Stripped like the Makefile's builds: a third smaller, so faster to copy.
+            run("go", "build", "-ldflags", "-s -w", "-o", bin_dir(goos, goarch) / cmd, f"./cmd/{cmd}", cwd=ROOT,
+                env={**env, "CGO_ENABLED": "0", "GOOS": goos, "GOARCH": goarch})
+
+
+def install_for(platform, node, energy):
+    """The install script for a node's platform."""
+    goos, _, sudo = platform[:3]
+    if goos == "linux" and sudo:
+        return install_script(HOST_SYSCTLS, energy, node.get("public_address") or "")
+    return home_install_script(energy)
+
+
+def install(config, name, node, energy, platform):
+    """Copy the binaries to one node and install the service there. Returns
+    the notes the install printed."""
+    script = install_for(platform, node, energy)
     on_node(config, name, "mkdir -p ~/.grover-deploy")
-    run("scp", "-q", "-F", config, LINUX_BIN / "grover", LINUX_BIN / "groverd", f"{name}:.grover-deploy/",
+    binaries = bin_dir(platform[0], platform[1])
+    run("scp", "-q", "-F", config, binaries / "grover", binaries / "groverd", f"{name}:.grover-deploy/",
         capture_output=True)
-    result = on_node(config, name, install_script(HOST_SYSCTLS, energy, node.get("public_address") or ""),
-                     check=False)
+    result = on_node(config, name, script, check=False)
     if result.returncode:
         raise RuntimeError(f"groverd on {name} did not start:\n{result.stderr.strip()}")
+    return [line.removeprefix("note: ") for line in result.stdout.splitlines() if line.startswith("note: ")]
 
 
-def deploy(inventory, energy):
-    """Build once, then install groverd on every node at the same time."""
+def ssh_configs(inventories):
+    """{node: the ssh config that reaches it}, across inventories."""
+    return {name: inv["ssh_config"] for inv in inventories for name in inv["nodes"]}
+
+
+def deploy(inventories, required):
+    """Find each node's platform and energy counters, build once per
+    platform, then install groverd on every node of every inventory at the
+    same time. Energy monitoring is on wherever RAPL is (required: nodes that
+    must have it)."""
     from concurrent.futures import ThreadPoolExecutor
-    config = inventory["ssh_config"]
-    build()
-    nodes = sorted(inventory["nodes"].items())
-    print(f"installing on {', '.join(name for name, _ in nodes)}", flush=True)
-    failed = []
+    configs = ssh_configs(inventories)
+    nodes = sorted((name, node) for inv in inventories for name, node in inv["nodes"].items())
     with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
-        jobs = {name: pool.submit(install, config, name, node, name in energy) for name, node in nodes}
+        probes = {name: pool.submit(probe, configs[name], name) for name, _ in nodes}
+    platforms, failed = {}, []
+    for name, job in probes.items():
+        try:
+            platforms[name] = job.result()
+        except Exception as error:
+            failed.append(f"{name}: {error}")
+    if failed:
+        raise RuntimeError("cannot reach or identify:\n  " + "\n  ".join(failed))
+    energy, setup = energy_plan(platforms, required)
+    for name in setup:  # one at a time: each may ask for a password
+        open_rapl(configs[name], name)
+        if probe(configs[name], name)[4] != "readable":
+            raise RuntimeError(f"{name}: RAPL counters still not readable after the root setup")
+    build({p[:2] for p in platforms.values()})
+    print(f"installing on {', '.join(name for name, _ in nodes)}", flush=True)
+    with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+        jobs = {name: pool.submit(install, configs[name], name, node, name in energy, platforms[name]) for name, node in nodes}
         for name, job in jobs.items():
             try:
-                job.result()
-                print(f"  {name}: running" + (" (energy monitor on)" if name in energy else ""), flush=True)
+                notes = job.result()
+                goos, goarch, sudo = platforms[name][:3]
+                kind = "" if goos == "linux" and sudo else " (tmux session groverd)"
+                print(f"  {name}: running on {goos}/{goarch}{kind}" + (" with energy monitor" if name in energy else ""), flush=True)
+                for note in notes:
+                    print(f"    {note}", flush=True)
             except Exception as error:
                 failed.append(f"{name}: {error}")
     if failed:
@@ -255,8 +454,8 @@ def deploy(inventory, energy):
 
 def connect(inventory, options=()):
     """Save each node as a grover CLI profile that reaches groverd over ssh,
-    through the bastion if there is one. The first node becomes the default,
-    which is where routes are stored. Other profiles are left alone."""
+    through the bastion if there is one. Other profiles, and which one is the
+    default, are left alone."""
     hosts = ssh_hosts(inventory["ssh_config"])
     bastion = hosts.get("bastion")
     grover = [ROOT / "bin/grover", *options]
@@ -275,44 +474,84 @@ def connect(inventory, options=()):
             if "hostkeyalias" in bastion and bastion["hostkeyalias"] != bastion["hostname"]:
                 flags += ["--ssh-jump-addr", bastion["hostname"]]
         run(*grover, "profile", "set", name, *flags, stdout=subprocess.DEVNULL)
-    run(*grover, "profile", "use", names[0])
 
 
 def prepare_routes(paths):
-    """Save routes ({name: (a, relay or None, b)}) and open their sessions."""
+    """Save routes ({name: (a, relay or None, b)}) and open their sessions,
+    all routes at once: each is independent, and each grover command spends
+    most of its time on ssh handshakes."""
+    from concurrent.futures import ThreadPoolExecutor
     grover = [ROOT / "bin/grover"]
     stored = json.loads(run(*grover, "--json", "route", "list", stdout=subprocess.PIPE).stdout)
-    for name in {route["name"] for route in stored["routes"]} & set(paths):
-        # A route saved with addresses that no longer work cannot be closed;
-        # route put below replaces it either way.
-        closed = run(*grover, "route", "close", name, check=False, capture_output=True)
-        if closed.returncode:
-            print(f"note: could not close old route {name} (replacing it anyway):",
-                  closed.stderr.strip().splitlines()[0] if closed.stderr.strip() else "", flush=True)
-    for name, (a, via, b) in paths.items():
+    existing = {route["name"] for route in stored["routes"]}
+
+    def one(name, a, via, b):
+        notes = []
+        if name in existing:
+            # A route saved with addresses that no longer work cannot be
+            # closed; route put below replaces it either way.
+            closed = run(*grover, "route", "close", name, check=False, capture_output=True)
+            if closed.returncode:
+                notes.append(f"could not close old route {name} (replacing it anyway): "
+                             + ((closed.stderr.strip().splitlines() or [""])[0]))
         run(*grover, "route", "put", name, "--between", f"{a},{b}",
-            *(("--via", via) if via else ()), stdout=subprocess.DEVNULL)
-        run(*grover, "route", "prepare", name, "--protocol", "tcp,udp", stdout=subprocess.DEVNULL)
+            *(("--via", via) if via else ()), capture_output=True)
+        # A protocol that cannot be opened is a note, not a failed deploy.
+        for protocol in ("tcp", "udp"):
+            opened = run(*grover, "route", "prepare", name, "--protocol", protocol, check=False, capture_output=True)
+            if opened.returncode:
+                notes.append(f"{name} over {protocol} not opened: " + ((opened.stderr.strip().splitlines() or ["failed"])[-1]))
+        return notes
+
+    failed = []
+    with ThreadPoolExecutor(max_workers=min(len(paths), 16) or 1) as pool:
+        jobs = {name: pool.submit(one, name, a, via, b) for name, (a, via, b) in paths.items()}
+        for name, job in jobs.items():
+            try:
+                for note in job.result():
+                    print(f"note: {note}", flush=True)
+            except subprocess.CalledProcessError as error:
+                failed.append(f"{name}: {(error.stderr or '').strip() or error}")
+    if failed:
+        raise RuntimeError("routes not saved:\n  " + "\n  ".join(failed))
     run(*grover, "route", "list")
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--inventory", required=True, type=Path, help="inventory.json of the reserved nodes")
+    p.add_argument("--inventory", required=True, type=Path, action="append",
+                   help="inventory.json of reserved nodes (repeatable: several are deployed in one run)")
     p.add_argument("--route", action="append", default=[], metavar="NAME=a,b|NAME=a,relay,b",
-                   help="a route to save and prepare (repeatable); default: every pair, named <a>-<b>")
+                   help="a route to save and prepare (repeatable; may span inventories); "
+                        "default: every pair within each inventory, named <a>-<b>")
+    p.add_argument("--no-routes", action="store_true", help="save no routes (install and save profiles only)")
     p.add_argument("--no-install", action="store_true",
                    help="only save CLI profiles and prepare routes (groverd already installed)")
     args = p.parse_args(argv)
     try:
-        inventory = load_inventory(args.inventory)
-        routes = parse_routes(args.route, inventory["nodes"])
+        if args.no_routes and args.route:
+            raise ValueError("--no-routes and --route contradict each other")
+        inventories = [load_inventory(path) for path in args.inventory]
+        names = [name for inv in inventories for name in inv["nodes"]]
+        if dupes := sorted({n for n in names if names.count(n) > 1}):
+            raise ValueError(f"nodes named in more than one inventory: {', '.join(dupes)} (profiles are named after nodes)")
+        if args.no_routes:
+            routes = {}
+        elif args.route:
+            routes = parse_routes(args.route, set(names))
+        else:
+            routes = {}
+            for inv in inventories:
+                routes.update(parse_routes([], inv["nodes"]))
         if not args.no_install:
-            deploy(inventory, energy_nodes(inventory))
+            required = set().union(*(energy_nodes(inv) for inv in inventories))
+            deploy(inventories, required)
         print("Saving CLI profiles (the grover CLI reaches each node over ssh)", flush=True)
-        connect(inventory)
-        print(f"Preparing routes: {', '.join(routes)}", flush=True)
-        prepare_routes(routes)
+        for inv in inventories:
+            connect(inv)
+        if routes:
+            print(f"Preparing routes: {', '.join(routes)}", flush=True)
+            prepare_routes(routes)
     except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:
         print(f"deploy: {error}", file=sys.stderr)
         return 1

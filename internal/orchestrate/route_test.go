@@ -32,7 +32,9 @@ func TestRouteSpecDirections(t *testing.T) {
 	if s, err := RouteSpec(r, "b", "a", udp); err != nil || s.ConnectFrom != bySource {
 		t.Fatalf("upload from the dialer: %+v %v", s, err)
 	}
-	if _, err := RouteSpec(r, "a", "b", udp); err == nil {
-		t.Fatal("udp toward the dialer should fail")
+	// UDP toward the dialer is sent by the source; NAT traversal (punching,
+	// or a check-in with the last relay) opens the hop into it.
+	if s, err := RouteSpec(r, "a", "b", udp); err != nil || s.ConnectFrom != bySource {
+		t.Fatalf("udp toward the dialer: %+v %v", s, err)
 	}
 }

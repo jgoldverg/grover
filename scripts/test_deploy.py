@@ -5,6 +5,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -98,15 +99,103 @@ class InstallTests(Base):
         scripts = {}
 
         def on_node(config, node, script, **_):
+            if script == deploy.PROBE:  # a has RAPL counters, b does not
+                rapl = "root" if node == "a" else "none"
+                return subprocess.CompletedProcess([], 0, f"Linux x86_64 sudo none {rapl}\n", "")
             scripts.setdefault(node, []).append(script)
             return subprocess.CompletedProcess([], 0, "", "")
         with patch.object(deploy, "build"), patch.object(deploy, "run"), patch.object(deploy, "on_node", on_node), \
                 contextlib.redirect_stdout(io.StringIO()):
-            deploy.deploy(self.inventory, {"a"})
+            deploy.deploy([self.inventory], {"a"})
         self.assertIn("--energy-monitor", scripts["a"][-1])
         self.assertNotIn("--energy-monitor", scripts["b"][-1])
         self.assertIn("--data-advertise-host 198.51.100.2", scripts["b"][-1])
         self.assertNotIn("--data-advertise-host", scripts["a"][-1])
+
+
+class PlatformTests(Base):
+    """Personal machines: Linux without passwordless sudo, and macOS."""
+
+    def probe(self, answer):
+        with patch.object(deploy, "on_node", return_value=subprocess.CompletedProcess([], 0, answer, "")):
+            return deploy.probe("cfg", "n")
+
+    def test_probe(self):
+        self.assertEqual(self.probe("Linux x86_64 sudo none root\n"), ("linux", "amd64", True, "none", "root"))
+        self.assertEqual(self.probe("Darwin arm64 nosudo none none\n"), ("darwin", "arm64", False, "none", "none"))
+        self.assertEqual(self.probe("Linux aarch64 nosudo kvm none\n"), ("linux", "arm64", False, "kvm", "none"))
+        with self.assertRaisesRegex(RuntimeError, "unexpected probe answer: 'FreeBSD amd64"):
+            self.probe("FreeBSD amd64 sudo none none\n")
+        self.assertEqual(subprocess.run(["bash", "-n"], input=deploy.PROBE, text=True).returncode, 0)
+
+    def test_probe_on_bare_metal_linux(self):
+        # systemd-detect-virt prints "none" and exits 1 on bare metal; under
+        # set -euo pipefail (as on_node runs scripts) the answer must still be
+        # five words.
+        with tempfile.TemporaryDirectory() as bin_dir:
+            fake = Path(bin_dir) / "systemd-detect-virt"
+            fake.write_text("#!/bin/sh\necho none\nexit 1\n")
+            fake.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            out = subprocess.run(["bash", "-c", "set -euo pipefail\n" + deploy.PROBE], text=True,
+                                 capture_output=True, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(len(out.stdout.split()), 5, out.stdout)
+        self.assertEqual(out.stdout.split()[3], "none")
+
+    def test_energy_wherever_rapl_is(self):
+        platforms = {
+            "tacc": ("linux", "amd64", True, "none", "module"),     # testbed: the service loads the driver
+            "buff": ("linux", "amd64", False, "none", "root"),      # personal: root opens it once
+            "buff2": ("linux", "amd64", False, "none", "readable"),  # already opened
+            "mini": ("darwin", "arm64", False, "none", "none"),     # no RAPL on macOS
+            "fab": ("linux", "amd64", True, "kvm", "readable"),     # a VM's counters are its host's
+        }
+        on, setup = deploy.energy_plan(platforms, required={"tacc"})
+        self.assertEqual(on, {"tacc", "buff", "buff2"})
+        self.assertEqual(setup, ["buff"])
+        with self.assertRaisesRegex(RuntimeError, "fab: no RAPL counters \\(kvm VM\\)"):
+            deploy.energy_plan(platforms, required={"fab"})
+
+    def test_root_setup_needs_a_terminal(self):
+        with patch.object(deploy.sys.stdin, "isatty", return_value=False), \
+                self.assertRaisesRegex(RuntimeError, "sudo sh -c"):
+            deploy.open_rapl("cfg", "buff")
+        self.assertNotIn("'", deploy.RAPL_ROOT_SETUP)  # it is passed inside single quotes
+        self.assertEqual(subprocess.run(["sh", "-n", "-c", deploy.RAPL_ROOT_SETUP]).returncode, 0)
+
+    def test_each_platform_gets_its_service(self):
+        root = deploy.install_for(("linux", "amd64", True), {}, False)
+        user = deploy.install_for(("linux", "amd64", False), {}, False)
+        mac = deploy.install_for(("darwin", "arm64", False), {"public_address": "198.51.100.7"}, False)
+        self.assertIn("/etc/systemd/system/groverd.service", root)
+        self.assertEqual(user, mac)  # personal machines: the same command everywhere
+        self.assertIn('tmux new-session -d -s groverd "$HOME/grover/bin/groverd --config $HOME/.grover/server_config.toml', mac)
+        self.assertIn('if [ ! -f "$HOME/.grover/server_config.toml" ]', mac)  # an existing config is kept
+        self.assertNotIn("--energy-monitor", mac)
+        self.assertIn("server_config.toml --energy-monitor", deploy.install_for(("linux", "amd64", False), {}, True))
+        self.assertNotIn("sudo", mac)
+        for script in (root, mac):
+            self.assertEqual(subprocess.run(["bash", "-n"], input=script, text=True).returncode, 0)
+
+    def test_notes_are_reported(self):
+        out = subprocess.CompletedProcess([], 0, "ok\nnote: no passwordless sudo, so ...\n", "")
+        with patch.object(deploy, "on_node", return_value=out), patch.object(deploy, "run"):
+            notes = deploy.install("cfg", "buff", {}, False, ("linux", "amd64", False))
+        self.assertEqual(notes, ["no passwordless sudo, so ..."])
+
+    def test_a_protocol_that_cannot_open_is_a_note(self):
+        def run(*command, **_):
+            if "--json" in command:
+                return subprocess.CompletedProcess([], 0, '{"routes": []}', "")
+            if "prepare" in command and "tcp" in command:
+                return subprocess.CompletedProcess([], 1, "", "error: buff cannot reach mini directly\n")
+            return subprocess.CompletedProcess([], 0, "", "")
+        out = io.StringIO()
+        with patch.object(deploy, "run", run), contextlib.redirect_stdout(out):
+            deploy.prepare_routes({"buff-mini": ("buff", None, "mini")})
+        self.assertIn("note: buff-mini over tcp not opened: error: buff cannot reach mini directly", out.getvalue())
+        self.assertNotIn("over udp", out.getvalue())
 
 
 class ConnectTests(Base):
@@ -121,8 +210,7 @@ class ConnectTests(Base):
             ("profile", "set", "a", "--server", "[2001:db8::1]:22444", "--insecure-control",
              "--ssh-user", "ubuntu", "--ssh-key", "/k/s", *jump),
             ("profile", "set", "b", "--server", "10.0.0.2:22444", "--insecure-control",
-             "--ssh-user", "ubuntu", "--ssh-key", "/k/s", *jump),
-            ("profile", "use", "a")])
+             "--ssh-user", "ubuntu", "--ssh-key", "/k/s", *jump)])  # the default profile is left alone
 
 
 class MainTests(Base):
@@ -148,3 +236,48 @@ class MainTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MultipleInventoryTests(Base):
+    def write_second(self, nodes):
+        path = self.dir / "second.json"
+        ssh = self.dir / "second.ssh"
+        ssh.write_text("".join(f"Host {n}\n  HostName {n}.example\n  User u\n" for n in nodes))
+        path.write_text(json.dumps({"schema_version": 1, "ssh_config": str(ssh),
+                                    "nodes": {n: {"requested": {"energy": False}} for n in nodes}}))
+        return path
+
+    def run_main(self, *argv):
+        err = io.StringIO()
+        with patch.object(deploy, "deploy") as install, patch.object(deploy, "connect") as connect, \
+                patch.object(deploy, "prepare_routes") as routes, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = deploy.main(list(argv))
+        return code, install, connect, routes, err.getvalue()
+
+    def test_one_run_installs_every_inventory(self):
+        first, second = str(self.write()), str(self.write_second(["buff", "mini"]))
+        code, install, connect, routes, err = self.run_main("--inventory", first, "--inventory", second)
+        self.assertEqual(code, 0, err)
+        inventories = install.call_args.args[0]
+        self.assertEqual(len(inventories), 2)
+        self.assertEqual(connect.call_count, 2)
+        made = routes.call_args.args[0]
+        self.assertIn("buff-mini", made)          # pairs within each inventory
+        self.assertNotIn("a-buff", made)          # but not across them
+        code, _, _, routes, err = self.run_main("--inventory", first, "--inventory", second, "--route", "x=a,buff")
+        self.assertEqual((code, list(routes.call_args.args[0])), (0, ["x"]), err)  # given routes may span them
+        code, _, _, routes, _ = self.run_main("--inventory", first, "--inventory", second, "--no-routes")
+        self.assertEqual(code, 0)
+        routes.assert_not_called()
+
+    def test_node_names_must_be_unique(self):
+        first = str(self.write())
+        code, install, *_, err = self.run_main("--inventory", first, "--inventory", str(self.write_second(["a"])))
+        self.assertEqual(code, 1)
+        install.assert_not_called()
+        self.assertIn("nodes named in more than one inventory: a", err)
+
+    def test_ssh_config_per_node(self):
+        self.assertEqual(deploy.ssh_configs([{"ssh_config": "x", "nodes": {"a": {}}}, {"ssh_config": "y", "nodes": {"b": {}}}]),
+                         {"a": "x", "b": "y"})

@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -33,19 +34,41 @@ import (
 var ErrNotFound = errors.New("forward not found")
 
 type Manager struct {
-	ports *dataport.Allocator
-	mu    sync.Mutex
-	byID  map[string]*forward
+	ports   *dataport.Allocator
+	buffers Buffers
+	mu      sync.Mutex
+	byID    map[string]*forward
 }
 
-func NewManager(ports *dataport.Allocator) *Manager {
-	return &Manager{ports: ports, byID: map[string]*forward{}}
+// Buffers are the socket buffer sizes UDP forwards ask for (0 = the kernel's
+// default). A relay passes every stream of a session through one socket each
+// way, so the kernel's small default drops bursts that endpoints, which ask
+// for large buffers, would have absorbed.
+type Buffers struct{ Read, Write uint64 }
+
+func NewManager(ports *dataport.Allocator, buffers Buffers) *Manager {
+	return &Manager{ports: ports, buffers: buffers, byID: map[string]*forward{}}
+}
+
+func (b Buffers) apply(c *net.UDPConn) {
+	if b.Read > 0 {
+		_ = c.SetReadBuffer(int(b.Read))
+	}
+	if b.Write > 0 {
+		_ = c.SetWriteBuffer(int(b.Write))
+	}
 }
 
 type forward struct {
 	pb     *pb.Forward
 	lease  *dataport.Lease
 	cancel context.CancelFunc
+	// UDP with egress_from_receiver: the sending socket, bound from the data
+	// port range so the receiver can reach it, and the secret a check-in from
+	// the receiver must carry.
+	egressLease *dataport.Lease
+	secret      []byte
+	buffers     Buffers
 
 	mu      sync.Mutex
 	state   pb.RuntimeState
@@ -57,7 +80,11 @@ type forward struct {
 
 func (m *Manager) Create(req *pb.CreateForwardRequest) (*pb.Forward, error) {
 	egress := req.GetEgress()
-	if egress.GetHost() == "" || egress.GetPort() == 0 {
+	fromReceiver := req.GetEgressFromReceiver()
+	if fromReceiver && req.GetProtocol() != pb.DataProtocol_DATA_PROTOCOL_UDP {
+		return nil, errors.New("egress_from_receiver is only for udp (for tcp, let the receiver dial: connect_from=destination)")
+	}
+	if !fromReceiver && (egress.GetHost() == "" || egress.GetPort() == 0) {
 		return nil, errors.New("egress host and port are required")
 	}
 	protocol := req.GetProtocol()
@@ -78,9 +105,22 @@ func (m *Manager) Create(req *pb.CreateForwardRequest) (*pb.Forward, error) {
 		return nil, err
 	}
 	host, port := lease.Endpoint()
+	var egressLease *dataport.Lease
+	var secret []byte
+	var checkIn *pb.DataEndpoint
+	if fromReceiver {
+		if egressLease, err = m.ports.AllocateUDP(); err != nil {
+			_ = lease.Close()
+			return nil, err
+		}
+		secret = wire.NewToken()
+		h, p := egressLease.Endpoint()
+		checkIn = &pb.DataEndpoint{Host: h, Port: p} // host is empty without data_advertise_host
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	f := &forward{
 		lease: lease, cancel: cancel, state: pb.RuntimeState_RUNTIME_STATE_RUNNING,
+		egressLease: egressLease, secret: secret, buffers: m.buffers,
 		pb: &pb.Forward{
 			ForwardId:         uuid.NewString(),
 			RouteId:           req.GetRouteId(),
@@ -90,6 +130,8 @@ func (m *Manager) Create(req *pb.CreateForwardRequest) (*pb.Forward, error) {
 			Ingress:           &pb.DataEndpoint{Host: host, Port: port},
 			Egress:            proto.Clone(egress).(*pb.DataEndpoint),
 			CreatedAtUnixNano: time.Now().UnixNano(),
+			CheckIn:           checkIn,
+			CheckInSecret:     secret,
 		},
 	}
 	m.mu.Lock()
@@ -161,6 +203,7 @@ func (f *forward) stop(state pb.RuntimeState, errText string) {
 	f.mu.Unlock()
 	f.cancel()
 	_ = f.lease.Close()
+	_ = f.egressLease.Close()
 }
 
 func (f *forward) snapshot() *pb.Forward {
@@ -228,42 +271,46 @@ type udpKey struct{ session, stream uint32 }
 
 func (f *forward) runUDP(ctx context.Context) {
 	ingress := f.lease.UDP
-	egressAddr, err := net.ResolveUDPAddr("udp", addr(f.pb.Egress))
+	egress, err := f.openEgress()
 	if err != nil {
 		f.stop(pb.RuntimeState_RUNTIME_STATE_FAILED, err.Error())
 		return
 	}
-	egress, err := net.DialUDP("udp", nil, egressAddr)
-	if err != nil {
-		f.stop(pb.RuntimeState_RUNTIME_STATE_FAILED, err.Error())
-		return
-	}
-	defer egress.Close()
-	stop := context.AfterFunc(ctx, func() { _ = egress.Close() })
+	defer egress.close()
+	stop := context.AfterFunc(ctx, egress.close)
 	defer stop()
+	f.buffers.apply(ingress)
+	f.buffers.apply(egress.conn)
 
+	// Where to send replies: each stream's sender, or the last sender for
+	// packets without a key. Addresses are netip values (no allocation per
+	// packet), and the map is written only when a stream's sender changes.
 	var (
 		mu      sync.RWMutex
-		senders = map[uint32]map[uint32]*net.UDPAddr{} // session -> stream -> sender
-		last    *net.UDPAddr
+		senders = map[udpKey]netip.AddrPort{}
+		last    atomic.Pointer[netip.AddrPort]
 	)
 	go func() { // sender -> receiver
 		buf := make([]byte, 64<<10)
 		for {
-			n, from, err := ingress.ReadFromUDP(buf)
+			n, from, err := ingress.ReadFromUDPAddrPort(buf)
 			if err != nil {
 				return
 			}
-			mu.Lock()
 			if k, ok := ingressKey(buf[:n]); ok {
-				if senders[k.session] == nil {
-					senders[k.session] = map[uint32]*net.UDPAddr{}
+				mu.RLock()
+				known, have := senders[k]
+				mu.RUnlock()
+				if !have || known != from {
+					mu.Lock()
+					senders[k] = from
+					mu.Unlock()
 				}
-				senders[k.session][k.stream] = from
 			}
-			last = from
-			mu.Unlock()
-			if _, err := egress.Write(buf[:n]); err != nil {
+			if l := last.Load(); l == nil || *l != from {
+				last.Store(&from)
+			}
+			if err := egress.send(buf[:n]); err != nil {
 				f.errors.Add(1)
 				continue
 			}
@@ -273,7 +320,7 @@ func (f *forward) runUDP(ctx context.Context) {
 	}()
 	buf := make([]byte, 64<<10)
 	for { // receiver -> sender
-		n, err := egress.Read(buf)
+		n, err := egress.recv(buf)
 		if err != nil {
 			if ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
 				f.errors.Add(1)
@@ -282,26 +329,108 @@ func (f *forward) runUDP(ctx context.Context) {
 			return
 		}
 		k, keyed := egressKey(buf[:n])
-		mu.RLock()
-		to := last
-		if keyed && senders[k.session][k.stream] != nil {
-			to = senders[k.session][k.stream]
+		var to netip.AddrPort
+		if l := last.Load(); l != nil {
+			to = *l
 		}
-		mu.RUnlock()
+		if keyed {
+			mu.RLock()
+			if a, ok := senders[k]; ok {
+				to = a
+			}
+			mu.RUnlock()
+		}
 		if kind, _, ok := wire.PeekUDPControl(buf[:n]); ok && (kind == wire.UDPDone || kind == wire.UDPError) {
 			mu.Lock()
-			delete(senders, k.session) // a resent START re-registers the sender
+			for key := range senders { // a resent START registers the sender again
+				if key.session == k.session {
+					delete(senders, key)
+				}
+			}
 			mu.Unlock()
 		}
-		if to == nil {
+		if !to.IsValid() {
 			continue
 		}
-		if _, err := ingress.WriteToUDP(buf[:n], to); err != nil {
+		if _, err := ingress.WriteToUDPAddrPort(buf[:n], to); err != nil {
 			f.errors.Add(1)
 			continue
 		}
 		f.bytesOut.Add(uint64(n))
 		f.packets.Add(1)
+	}
+}
+
+// udpEgress is a forward's sending socket: connected to a fixed next hop, or,
+// when the next hop cannot be reached first, waiting for that hop to check in.
+type udpEgress struct {
+	conn   *net.UDPConn
+	fixed  bool
+	secret []byte
+	peer   atomic.Pointer[netip.AddrPort] // learned from check-ins
+	f      *forward
+}
+
+var errNoCheckIn = errors.New("the receiver has not checked in yet")
+
+func (f *forward) openEgress() (*udpEgress, error) {
+	if f.egressLease != nil {
+		return &udpEgress{conn: f.egressLease.UDP, secret: f.secret, f: f}, nil
+	}
+	egressAddr, err := net.ResolveUDPAddr("udp", addr(f.pb.Egress))
+	if err != nil {
+		return nil, err
+	}
+	conn, err := net.DialUDP("udp", nil, egressAddr)
+	if err != nil {
+		return nil, err
+	}
+	return &udpEgress{conn: conn, fixed: true, f: f}, nil
+}
+
+func (e *udpEgress) close() { _ = e.conn.Close() }
+
+func (e *udpEgress) send(p []byte) error {
+	if e.fixed {
+		_, err := e.conn.Write(p)
+		return err
+	}
+	peer := e.peer.Load()
+	if peer == nil {
+		return errNoCheckIn // the end-to-end probe retries until the receiver checks in
+	}
+	_, err := e.conn.WriteToUDPAddrPort(p, *peer)
+	return err
+}
+
+// recv returns the next packet from the next hop. With a learned peer, a
+// check-in carrying the secret sets (or moves) the peer and is not returned;
+// a wrong check-in, and anything from another address, is dropped.
+func (e *udpEgress) recv(buf []byte) (int, error) {
+	if e.fixed {
+		return e.conn.Read(buf)
+	}
+	for {
+		n, from, err := e.conn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			return 0, err
+		}
+		if kind, _, ok := wire.PeekUDPControl(buf[:n]); ok && kind == wire.UDPCheckIn {
+			secret, ok := wire.DecodeUDPCheckIn(buf[:n])
+			if !ok || !wire.TokenEqual(secret, e.secret) {
+				e.f.errors.Add(1)
+				continue
+			}
+			if old := e.peer.Load(); old == nil || *old != from {
+				e.peer.Store(&from)
+				slog.Info("receiver checked in", "forward_id", e.f.pb.ForwardId, "session_id", e.f.pb.SessionId, "from", from.String())
+			}
+			continue
+		}
+		if peer := e.peer.Load(); peer == nil || *peer != from {
+			continue
+		}
+		return n, nil
 	}
 }
 

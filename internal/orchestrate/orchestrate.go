@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/jgoldverg/grover/internal/client"
 	"github.com/jgoldverg/grover/internal/pb"
@@ -52,10 +54,11 @@ func RouteSpec(r *pb.Route, source, destination string, protocol pb.DataProtocol
 	default:
 		return Spec{}, fmt.Errorf("route %s does not connect %s and %s", r.GetName(), source, destination)
 	}
-	if r.GetDialer() == destination {
-		if protocol == pb.DataProtocol_DATA_PROTOCOL_UDP {
-			return Spec{}, fmt.Errorf("route %s: udp cannot send to the node that dials; use tcp", r.GetName())
-		}
+	// A destination that must dial (behind a firewall or NAT): over TCP it
+	// opens the connections itself. UDP is sent by the source as usual; the
+	// hop into the destination is then opened by NAT traversal (punching, or
+	// a check-in with the last relay).
+	if r.GetDialer() == destination && protocol == pb.DataProtocol_DATA_PROTOCOL_TCP {
 		spec.ConnectFrom = pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION
 	}
 	return spec, nil
@@ -114,7 +117,7 @@ func Prepare(ctx context.Context, pool *client.Pool, spec Spec) (_ *pb.RouteSess
 		}
 		next, listener := sess.Source.GetData(), src
 		for i := range spec.Via {
-			hop, relay, err := createForward(ctx, pool, spec, sess.SessionId, i, listener, next)
+			hop, relay, err := createForward(ctx, pool, spec, sess.SessionId, i, listener, next, "")
 			if err != nil {
 				return nil, err
 			}
@@ -150,7 +153,11 @@ func Prepare(ctx context.Context, pool *client.Pool, spec Spec) (_ *pb.RouteSess
 		next, listener := sess.Destination.GetData(), dst
 		hops := make([]*pb.Hop, len(spec.Via))
 		for i := len(spec.Via) - 1; i >= 0; i-- {
-			hop, relay, err := createForward(ctx, pool, spec, sess.SessionId, i, listener, next)
+			checkIn := "" // only the destination can check in with the relay before it
+			if i == len(spec.Via)-1 {
+				checkIn = sess.Destination.GetEndpointId()
+			}
+			hop, relay, err := createForward(ctx, pool, spec, sess.SessionId, i, listener, next, checkIn)
 			if err != nil {
 				return nil, err
 			}
@@ -180,7 +187,7 @@ func Prepare(ctx context.Context, pool *client.Pool, spec Spec) (_ *pb.RouteSess
 		}
 		if err != nil {
 			if spec.Protocol == pb.DataProtocol_DATA_PROTOCOL_UDP && len(spec.Via) > 0 {
-				err = fmt.Errorf("%w (NAT traversal is only tried on paths without relays)", err)
+				err = fmt.Errorf("%w (through relays, NAT traversal covers only the last hop: the destination checking in with the last relay)", err)
 			}
 			return nil, err
 		}
@@ -237,35 +244,68 @@ func punch(ctx context.Context, src, dst *client.Conn, spec Spec, sess *pb.Route
 			varies bool
 		}{{dst.Node.Name, d.GetMappingVaries()}, {src.Node.Name, sess.Source.GetMappingVaries()}} {
 			if ep.varies {
-				err = fmt.Errorf("%w; STUN servers saw %s at different addresses (symmetric NAT), which punching cannot get through: this path needs a relay", err, ep.node)
+				err = fmt.Errorf("%w; STUN servers saw %s at different addresses (its NAT picks a new port per destination). "+
+					"Punching gets through that only if %s can be reached at its data_advertise_host; otherwise this path needs a relay", err, ep.node, ep.node)
 			}
 		}
 		return nil, err
 	}
 	sess.Source = opened
 	slog.Info("hop address selected", "from", src.Node.Name, "to", dst.Node.Name, "host", public.GetHost(),
-		"port", public.GetPort(), "punched", true, "sockets", len(opened.GetPublic()))
+		"port", public.GetPort(), "punched", true, "punch_addresses", len(opened.GetPublic()))
 	return public, nil
 }
 
 // createForward opens a forward on relay i toward next, which listens on
 // listener. The hop's Egress is the address the relay verified it can reach.
-func createForward(ctx context.Context, pool *client.Pool, spec Spec, sessionID string, i int, listener *client.Conn, next *pb.DataEndpoint) (*pb.Hop, *client.Conn, error) {
+//
+// If the relay cannot reach next, the hop is UDP and the listener is the
+// destination endpoint checkIn, the destination checks in with the relay
+// instead: it sends a packet with the forward's secret from its data port
+// to the relay, which then sends to wherever that came from. The end-to-end
+// probe later in Prepare proves the whole path.
+func createForward(ctx context.Context, pool *client.Pool, spec Spec, sessionID string, i int, listener *client.Conn, next *pb.DataEndpoint, checkIn string) (*pb.Hop, *client.Conn, error) {
 	relay, err := pool.Get(ctx, spec.Via[i])
 	if err != nil {
 		return nil, nil, err
 	}
+	req := &pb.CreateForwardRequest{RouteId: spec.RouteID, SessionId: sessionID, HopIndex: uint32(i + 1), Protocol: spec.Protocol}
+	method := "direct"
 	egress, err := reachable(ctx, relay, listener, spec.Protocol, next)
 	if err != nil {
-		return nil, nil, err
+		if spec.Protocol != pb.DataProtocol_DATA_PROTOCOL_UDP || checkIn == "" {
+			return nil, nil, err
+		}
+		slog.Info("relay cannot reach the destination; the destination will check in", "relay", relay.Node.Name,
+			"destination", listener.Node.Name, "reason", err)
+		req.EgressFromReceiver, method = true, "check-in"
+	} else {
+		req.Egress = egress
 	}
-	fw, err := relay.Relays.CreateForward(ctx, &pb.CreateForwardRequest{
-		RouteId: spec.RouteID, SessionId: sessionID, HopIndex: uint32(i + 1), Protocol: spec.Protocol, Egress: egress,
-	})
+	fw, err := relay.Relays.CreateForward(ctx, req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create forward on relay %s: %w", relay.Node.Name, err)
 	}
-	return &pb.Hop{Index: uint32(i + 1), Control: relay.Node.Addr, ForwardId: fw.ForwardId, Ingress: fw.Ingress, Egress: fw.Egress}, relay, nil
+	hop := &pb.Hop{Index: uint32(i + 1), Control: relay.Node.Addr, ForwardId: fw.ForwardId, Ingress: fw.Ingress, Egress: fw.Egress, Method: method}
+	if method == "check-in" {
+		at := proto.Clone(fw.GetCheckIn()).(*pb.DataEndpoint)
+		if at.GetHost() == "" { // the relay has no data_advertise_host: use the address the CLI reaches it at
+			if at.Host, _, err = net.SplitHostPort(relay.Node.Addr); err != nil {
+				return nil, nil, fmt.Errorf("relay %s has no data_advertise_host and no usable control address: %w", relay.Node.Name, err)
+			}
+		}
+		if _, err := listener.Transfers.CheckIn(ctx, &pb.CheckInRequest{EndpointId: checkIn, Relay: at, Secret: fw.GetCheckInSecret()}); err != nil {
+			_, _ = relay.Relays.DeleteForward(context.WithoutCancel(ctx), &pb.ForwardRef{ForwardId: fw.ForwardId})
+			return nil, nil, fmt.Errorf("%s checking in with relay %s at %s: %w", listener.Node.Name, relay.Node.Name, endpointString(at), err)
+		}
+		hop.Egress = next
+		slog.Info("hop address selected", "from", relay.Node.Name, "to", listener.Node.Name, "method", method, "relay_socket", endpointString(at))
+	}
+	return hop, relay, nil
+}
+
+func endpointString(ep *pb.DataEndpoint) string {
+	return net.JoinHostPort(ep.GetHost(), fmt.Sprint(ep.GetPort()))
 }
 
 // Close tears down a session recorded on sourceNode. It refuses while a job

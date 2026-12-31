@@ -34,6 +34,10 @@ const (
 	// token matches.
 	UDPPunchReq byte = 8
 	UDPPunched  byte = 9
+	// receiver -> relay: secret [16]. A relay whose next hop cannot be reached
+	// first sends that hop's data to wherever a check-in with the right secret
+	// came from. Never forwarded.
+	UDPCheckIn byte = 10
 
 	// MaxPunchAddrs keeps a PUNCH_REQ within one 1500-byte Ethernet frame.
 	MaxPunchAddrs = 200
@@ -206,6 +210,25 @@ func DecodeUDPPunchReq(p []byte) (key uint32, token []byte, addrs []netip.AddrPo
 		b = b[6:]
 	}
 	return key, token, addrs, true
+}
+
+// EncodeUDPCheckIn builds a check-in packet: the 13-byte control prefix (kind
+// 10, key 0) followed by the 16-byte secret, 29 bytes in all.
+func EncodeUDPCheckIn(secret []byte) ([]byte, error) {
+	if len(secret) != TokenLen {
+		return nil, fmt.Errorf("check-in secret must be %d bytes", TokenLen)
+	}
+	return append(appendUDPPrefix(make([]byte, 0, udpPrefixLen+TokenLen), UDPCheckIn, 0), secret...), nil
+}
+
+// DecodeUDPCheckIn returns a check-in packet's secret. ok=false means p is not
+// a well-formed check-in.
+func DecodeUDPCheckIn(p []byte) (secret []byte, ok bool) {
+	kind, _, ok := PeekUDPControl(p)
+	if !ok || kind != UDPCheckIn || len(p) != udpPrefixLen+TokenLen {
+		return nil, false
+	}
+	return p[udpPrefixLen:], true
 }
 
 // EncodeUDPControl builds READY/DONE/PUNCH/PONG packets, or ERROR with a message.

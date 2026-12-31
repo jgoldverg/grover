@@ -88,7 +88,7 @@ func New(cfg config.Server, monitor *energy.RAPLMonitor) (*Server, error) {
 		grpc:      grpc.NewServer(opts...),
 		ports:     ports,
 		Transfers: transfers,
-		Relays:    relay.NewManager(ports),
+		Relays:    relay.NewManager(ports, relay.Buffers{Read: cfg.Tuning.UDPSocketRead, Write: cfg.Tuning.UDPSocketWrite}),
 		Routes:    routeStore,
 		Sessions:  sessions,
 		History:   history.NewReader(cfg.JobLogDir),

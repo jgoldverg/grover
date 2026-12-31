@@ -116,7 +116,7 @@ func routeList(a *app) *cobra.Command {
 			if a.jsonOut {
 				return printProto(cmd.OutOrStdout(), &pb.RouteList{Routes: list})
 			}
-			a.printRoutes(cmd.OutOrStdout(), list)
+			a.printRoutesOpen(cmd.OutOrStdout(), list, a.openSessions(cmd.Context(), list))
 			return nil
 		},
 	}
@@ -517,6 +517,89 @@ func (a *app) direction(s *pb.RouteSession) string {
 	return a.cfg.NameOf(s.SourceControl) + " -> " + a.cfg.NameOf(s.DestinationControl)
 }
 
+// openSessions asks each route end once, in parallel, for every session it
+// has open, and groups them by route. Sessions live on the sending end.
+func (a *app) openSessions(ctx context.Context, rs []*pb.Route) map[string][]*pb.RouteSession {
+	var ends []string
+	for _, r := range rs {
+		for _, n := range []string{r.A, r.B} {
+			if !slices.Contains(ends, n) {
+				ends = append(ends, n)
+			}
+		}
+	}
+	var mu sync.Mutex
+	out := map[string][]*pb.RouteSession{}
+	a.onNodes(ctx, ends, func(ctx context.Context, c *client.Conn) error {
+		list, err := c.Sessions.ListSessions(ctx, &pb.ListSessionsRequest{})
+		mu.Lock()
+		defer mu.Unlock()
+		for _, s := range list.GetSessions() {
+			out[s.RouteId] = append(out[s.RouteId], s)
+		}
+		return err
+	})
+	return out
+}
+
+// openSummary says what a route has open, per protocol: how its sessions
+// reach the other end, and in which directions, e.g. "udp punched both ways".
+func (a *app) openSummary(r *pb.Route, sessions []*pb.RouteSession) string {
+	if len(sessions) == 0 {
+		return "nothing open"
+	}
+	type key struct{ proto, kind string }
+	dirs := map[key][]string{}
+	var failed []string
+	var keys []key
+	for _, s := range sessions {
+		k := key{protoName(s.Protocol), a.pathKind(s)}
+		if _, seen := dirs[k]; !seen {
+			keys = append(keys, k)
+		}
+		dirs[k] = append(dirs[k], a.direction(s))
+		if s.State == pb.RuntimeState_RUNTIME_STATE_FAILED {
+			failed = append(failed, fmt.Sprintf("%s %s failed", protoName(s.Protocol), a.direction(s)))
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return keys[i].proto < keys[j].proto || (keys[i].proto == keys[j].proto && keys[i].kind < keys[j].kind)
+	})
+	var parts []string
+	for _, k := range keys {
+		d := slices.Compact(slices.Sorted(slices.Values(dirs[k])))
+		way := strings.Join(d, ", ") + " only"
+		forward := a.cfg.NameOf(r.A) + " -> " + a.cfg.NameOf(r.B)
+		backward := a.cfg.NameOf(r.B) + " -> " + a.cfg.NameOf(r.A)
+		if slices.Contains(d, forward) && slices.Contains(d, backward) {
+			way = "both ways"
+		}
+		parts = append(parts, fmt.Sprintf("%s %s %s", k.proto, k.kind, way))
+	}
+	if len(failed) > 0 {
+		parts = append(parts, "("+strings.Join(failed, ", ")+")")
+	}
+	return strings.Join(parts, "; ")
+}
+
+// printRoutesOpen lists routes with what each has open.
+func (a *app) printRoutesOpen(w io.Writer, rs []*pb.Route, open map[string][]*pb.RouteSession) {
+	if len(rs) == 0 {
+		a.printRoutes(w, rs)
+		return
+	}
+	t := table(w)
+	fmt.Fprintln(t, "ROUTE\tPATH\tDIALER\tOPEN")
+	for _, r := range rs {
+		dialer := "sender"
+		if r.Dialer != "" {
+			dialer = a.cfg.NameOf(r.Dialer)
+		}
+		fmt.Fprintf(t, "%s\t%s\t%s\t%s\n", r.Name, a.path(r), dialer, a.openSummary(r, open[r.Name]))
+	}
+	t.Flush()
+}
+
 func (a *app) printRoutes(w io.Writer, rs []*pb.Route) {
 	if len(rs) == 0 {
 		fmt.Fprintln(w, "no routes; add one with: grover route put <name> --between <node>,<node>")
@@ -546,7 +629,7 @@ func (a *app) printSessions(w io.Writer, sessions []*pb.RouteSession) {
 			job = "job " + s.ActiveJobId
 		}
 		fmt.Fprintf(t, "  %s\t%s\t%s\t%s\t%s\t%s\n", a.direction(s), protoName(s.Protocol), stateName(s.State),
-			pathKind(s), dataPath(s), job)
+			a.pathKind(s), dataPath(s), job)
 		if s.GetError() != "" {
 			fmt.Fprintf(t, "  \t\t\t%s\n", s.GetError())
 		}
@@ -555,16 +638,39 @@ func (a *app) printSessions(w io.Writer, sessions []*pb.RouteSession) {
 }
 
 // pathKind is how the session reaches the other end.
-func pathKind(s *pb.RouteSession) string {
+func (a *app) pathKind(s *pb.RouteSession) string {
 	switch {
+	case s.GetConnectFrom() == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION && len(s.GetHops()) > 0:
+		return relayPath(s, a.cfg.NameOf) + " (receiver dials)"
 	case s.GetConnectFrom() == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION:
-		return "reverse"
+		return "receiver dials"
 	case s.GetSource().GetEndpointId() != "":
 		return "punched"
 	case len(s.GetHops()) > 0:
-		return fmt.Sprintf("%d relay(s)", len(s.GetHops()))
+		return relayPath(s, a.cfg.NameOf)
 	}
 	return "direct"
+}
+
+// relayPath names a session's relays and says when the destination checked
+// in with the last one (it could not be reached first). name maps a control
+// address to a profile name; nil keeps addresses.
+func relayPath(s *pb.RouteSession, name func(string) string) string {
+	var relays []string
+	checkedIn := false
+	for _, hop := range s.GetHops() {
+		n := hop.GetControl()
+		if name != nil {
+			n = name(n)
+		}
+		relays = append(relays, n)
+		checkedIn = checkedIn || hop.GetMethod() == "check-in"
+	}
+	out := "via " + strings.Join(relays, ", ")
+	if checkedIn {
+		out += " (destination checked in)"
+	}
+	return out
 }
 
 // dataPath is the addresses data crosses: where the source sends, then each
@@ -576,6 +682,10 @@ func dataPath(s *pb.RouteSession) string {
 	}
 	path := []string{endpointLabel(s.GetData())}
 	for _, hop := range s.GetHops() {
+		if hop.GetMethod() == "check-in" { // no address to dial: the receiver checked in
+			path = append(path, "destination (checked in)")
+			continue
+		}
 		path = append(path, endpointLabel(hop.Egress))
 	}
 	return "via " + strings.Join(path, " -> ")

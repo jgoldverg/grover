@@ -38,7 +38,7 @@ kill $(cat .grover-local/*.pid)
 | Thing | What it is | Where it lives |
 |---|---|---|
 | **Profile** | A named node: control address + TLS settings. Profile names work as location prefixes (`uc:/data`). | `~/.grover/cli_config.toml` |
-| **Route** | A named two-way path between two nodes: the ends, relays (`--via`), and optionally the only end that can dial (`--dialer`). No direction, protocol, or file paths. | `routes.json` on the default node |
+| **Route** | A named two-way path between two nodes: the ends, relays (`--via`), and optionally the only end that can dial (`--dialer`). No direction, protocol, or file paths. | `routes.json` on every node it names; the CLI asks the nodes |
 | **Session** | What one direction and protocol of a route has open: endpoints, relay forwards, a token. Opened by the first transfer, reused afterwards, one job at a time. | memory of the sending node |
 | **Job** | One transfer: source paths → destination directory, with tuning. | the source node; the destination node reports its receive-side view under the same id |
 
@@ -67,6 +67,16 @@ grover node info uc     # host, CPU, memory, configured folders and their disks,
                         # link speed), data ports and STUN, socket buffers wanted vs granted by the
                         # kernel, RAPL, and the node's default tuning
 ```
+
+```sh
+grover energy watch                  # live chart of every node's power (RAPL), refreshed each second
+grover energy watch tacc uc slc      # some nodes; --window 5m for more history, --interval 500ms
+grover energy watch tacc --json      # one JSON line per sample instead, to log or plot elsewhere
+```
+
+Each node's chart shows total watts over the window (its min and max on the
+axis), with now/avg/min/peak and the watts of each RAPL domain. Nodes without
+RAPL (macOS, VMs) say so.
 
 `node status` warns when nodes run different builds; all nodes should run the
 same one. Host and CPU facts are read once when groverd starts; the rest when
@@ -218,8 +228,12 @@ direct address works for a UDP path without relays (or with `route prepare
 1. The destination asks the STUN servers (`stun_servers`) from its data port
    what public address they see.
 2. The source opens the session's sockets (a control socket, plus its default
-   concurrency x parallelism for data), learns each one's public address the
-   same way, and points them at the destination's public address.
+   concurrency x parallelism for data) and points them at the destination's
+   public address. A source that can be reached at its `data_advertise_host`
+   (a public IP or floating IP) needs nothing more: the destination sends to
+   advertised-address:socket-port first, and the source's replies go back
+   through the entry that creates. Only a source that cannot be reached asks
+   STUN where each socket's packets appear.
 3. The CLI gives the destination those addresses, and the destination sends a
    small PUNCH packet from its data port to each, which opens its own NAT or
    firewall for them. The source's sockets have already sent to the
@@ -243,7 +257,20 @@ whatever carries the control connection. What punching cannot cross:
   (symmetric NAT, common behind enterprise firewalls and some VPNs). With two
   STUN servers groverd notices this and says so; such a path needs a relay.
 - Networks that block outbound UDP, or UDP to the STUN servers.
-- Relays and TCP: NAT traversal is UDP-only and only on direct paths.
+- TCP: NAT traversal is UDP-only. For TCP into a node that cannot be reached,
+  give the route `--dialer <node>`: that node opens the connections itself.
+
+**Through relays.** When a relay cannot reach the destination (UDP), the
+destination checks in with it: from its data port it sends the relay a 29-byte
+packet with a secret the relay made up for this forward (passed to the
+destination over the control connections), at once and then every 15 s. The
+relay sends the session's data to wherever that packet came from, and ignores
+check-ins without the secret. This needs no STUN and works behind any NAT,
+because the relay is reachable. `route list` shows such a path as
+`via <relay> (destination checked in)`. A route with `--dialer <destination>`
+therefore carries both protocols: TCP with the destination dialing, UDP by
+punching (direct) or checking in (through relays). Hops between relays, and
+relays that are themselves behind NAT, are not traversed yet.
 
 Two nodes behind the same NAT reach each other through its public address only
 if the NAT supports hairpinning; shared subnets are tried first anyway.

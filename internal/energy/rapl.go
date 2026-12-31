@@ -146,6 +146,11 @@ func discoverRAPLDomains(root string) ([]RAPLDomain, error) {
 	}
 	nameCounts := map[string]int{}
 	var domains []RAPLDomain
+	// /sys/class/powercap lists every zone flat (intel-rapl:0, intel-rapl:0:0,
+	// ...) as links into one tree, and each package's subzones are also its
+	// subdirectories: the same counter is reached twice. Count each real
+	// file once, or subdomains (dram, cores) are added to totals twice.
+	seen := map[string]bool{}
 	var visit func(string) error
 	visit = func(dir string) error {
 		entries, err := os.ReadDir(dir)
@@ -153,6 +158,14 @@ func discoverRAPLDomains(root string) ([]RAPLDomain, error) {
 			return err
 		}
 		energyPath := filepath.Join(dir, "energy_uj")
+		real, err := filepath.EvalSymlinks(energyPath)
+		if err != nil {
+			real = energyPath
+		}
+		if seen[real] {
+			return nil
+		}
+		seen[real] = true
 		if stat, err := os.Stat(energyPath); err == nil && !stat.IsDir() {
 			if _, err := readUintFile(energyPath); err == nil {
 				name := classifyDomain(dir)
