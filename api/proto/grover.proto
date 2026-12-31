@@ -177,6 +177,19 @@ message EnergySample {
   uint32 running_jobs = 4;
 }
 
+// PowerRequest asks for a node's recorded power between two times, from its
+// continuous energy log (energy_sample_ms apart).
+message PowerRequest {
+  int64 since_unix_nano = 1;
+  int64 until_unix_nano = 2;
+}
+
+// PowerBatch is a run of consecutive samples; a long window comes in several.
+// Each sample's watts are the average since the previous sample.
+message PowerBatch {
+  repeated EnergySample samples = 1;
+}
+
 message DomainPower {
   string name = 1;  // e.g. pkg, pkg_1, dram, cores
   double watts = 2;
@@ -189,6 +202,9 @@ service NodeControl {
   // WatchEnergy streams the node's power until the client leaves. Fails with
   // FAILED_PRECONDITION where energy monitoring is off.
   rpc WatchEnergy(WatchEnergyRequest) returns (stream EnergySample);
+  // GetPower streams the node's recorded power for a time window. Fails with
+  // FAILED_PRECONDITION where energy monitoring is off.
+  rpc GetPower(PowerRequest) returns (stream PowerBatch);
   // Probe checks, from this node, that a Grover data endpoint answers at target.
   rpc Probe(ProbeRequest) returns (Empty);
 }

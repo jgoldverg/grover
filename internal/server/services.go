@@ -110,6 +110,10 @@ func (n *nodeService) WatchEnergy(req *pb.WatchEnergyRequest, stream pb.NodeCont
 	return n.s.watchEnergy(req, stream)
 }
 
+func (n *nodeService) GetPower(req *pb.PowerRequest, stream pb.NodeControl_GetPowerServer) error {
+	return n.s.getPower(req, stream)
+}
+
 func (n *nodeService) Probe(ctx context.Context, req *pb.ProbeRequest) (*pb.Empty, error) {
 	if id := req.GetEndpointId(); id != "" {
 		return empty, n.s.Transfers.ProbePunched(ctx, id)
