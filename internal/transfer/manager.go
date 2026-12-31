@@ -122,6 +122,13 @@ func (m *Manager) PrepareEndpoint(req *pb.PrepareEndpointRequest) (*pb.TransferE
 	return ep, nil
 }
 
+// socketsNeeded is how many sockets a job can use at once over UDP: one per
+// stream of each file in flight, and no more files are in flight than the job
+// has.
+func socketsNeeded(t tuning.Tuning, files int) int {
+	return int(min(t.Concurrency, uint32(max(files, 1))) * t.Parallelism)
+}
+
 // PunchEndpoint opens the NAT/firewall path for an endpoint (punch.go).
 func (m *Manager) PunchEndpoint(ctx context.Context, id string, peers []*pb.DataEndpoint) (*pb.TransferEndpoint, error) {
 	return m.endpoints.Punch(ctx, id, peers)
@@ -135,6 +142,11 @@ func (m *Manager) PunchedHealth(id string) error {
 		return err
 	}
 	return ps.err()
+}
+
+// CheckIn makes a destination UDP endpoint check in with a relay.
+func (m *Manager) CheckIn(id string, relay *pb.DataEndpoint, secret []byte) error {
+	return m.endpoints.CheckIn(id, relay, secret)
 }
 
 // ProbePunched checks that a punched endpoint on this node still reaches its
@@ -222,7 +234,7 @@ func (m *Manager) attachSession(ctx context.Context, j *job, sid string) error {
 	}
 	t, err := m.targetFor(s)
 	if err == nil && t.punched != nil {
-		err = t.punched.ensure(ctx, int(j.tuning.Concurrency*j.tuning.Parallelism))
+		err = t.punched.ensure(ctx, socketsNeeded(j.tuning, len(j.files)))
 	}
 	if err != nil {
 		m.opts.Sessions.Release(sid, j.id)
@@ -424,7 +436,7 @@ func (m *Manager) TuneJob(id string, t tuning.Tuning) (*pb.Job, error) {
 	j.mu.Unlock()
 	if target != nil && target.punched != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), growTimeout)
-		err := target.punched.ensure(ctx, int(merged.Concurrency*merged.Parallelism))
+		err := target.punched.ensure(ctx, socketsNeeded(merged, len(j.files)))
 		cancel()
 		if err != nil {
 			return nil, err

@@ -30,10 +30,11 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	NodeControl_GetInfo_FullMethodName   = "/grover.v1.NodeControl/GetInfo"
-	NodeControl_GetStatus_FullMethodName = "/grover.v1.NodeControl/GetStatus"
-	NodeControl_Describe_FullMethodName  = "/grover.v1.NodeControl/Describe"
-	NodeControl_Probe_FullMethodName     = "/grover.v1.NodeControl/Probe"
+	NodeControl_GetInfo_FullMethodName     = "/grover.v1.NodeControl/GetInfo"
+	NodeControl_GetStatus_FullMethodName   = "/grover.v1.NodeControl/GetStatus"
+	NodeControl_Describe_FullMethodName    = "/grover.v1.NodeControl/Describe"
+	NodeControl_WatchEnergy_FullMethodName = "/grover.v1.NodeControl/WatchEnergy"
+	NodeControl_Probe_FullMethodName       = "/grover.v1.NodeControl/Probe"
 )
 
 // NodeControlClient is the client API for NodeControl service.
@@ -43,6 +44,9 @@ type NodeControlClient interface {
 	GetInfo(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*NodeInfo, error)
 	GetStatus(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*NodeStatus, error)
 	Describe(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*NodeDescription, error)
+	// WatchEnergy streams the node's power until the client leaves. Fails with
+	// FAILED_PRECONDITION where energy monitoring is off.
+	WatchEnergy(ctx context.Context, in *WatchEnergyRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[EnergySample], error)
 	// Probe checks, from this node, that a Grover data endpoint answers at target.
 	Probe(ctx context.Context, in *ProbeRequest, opts ...grpc.CallOption) (*Empty, error)
 }
@@ -85,6 +89,25 @@ func (c *nodeControlClient) Describe(ctx context.Context, in *Empty, opts ...grp
 	return out, nil
 }
 
+func (c *nodeControlClient) WatchEnergy(ctx context.Context, in *WatchEnergyRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[EnergySample], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &NodeControl_ServiceDesc.Streams[0], NodeControl_WatchEnergy_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[WatchEnergyRequest, EnergySample]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type NodeControl_WatchEnergyClient = grpc.ServerStreamingClient[EnergySample]
+
 func (c *nodeControlClient) Probe(ctx context.Context, in *ProbeRequest, opts ...grpc.CallOption) (*Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Empty)
@@ -102,6 +125,9 @@ type NodeControlServer interface {
 	GetInfo(context.Context, *Empty) (*NodeInfo, error)
 	GetStatus(context.Context, *Empty) (*NodeStatus, error)
 	Describe(context.Context, *Empty) (*NodeDescription, error)
+	// WatchEnergy streams the node's power until the client leaves. Fails with
+	// FAILED_PRECONDITION where energy monitoring is off.
+	WatchEnergy(*WatchEnergyRequest, grpc.ServerStreamingServer[EnergySample]) error
 	// Probe checks, from this node, that a Grover data endpoint answers at target.
 	Probe(context.Context, *ProbeRequest) (*Empty, error)
 	mustEmbedUnimplementedNodeControlServer()
@@ -122,6 +148,9 @@ func (UnimplementedNodeControlServer) GetStatus(context.Context, *Empty) (*NodeS
 }
 func (UnimplementedNodeControlServer) Describe(context.Context, *Empty) (*NodeDescription, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Describe not implemented")
+}
+func (UnimplementedNodeControlServer) WatchEnergy(*WatchEnergyRequest, grpc.ServerStreamingServer[EnergySample]) error {
+	return status.Errorf(codes.Unimplemented, "method WatchEnergy not implemented")
 }
 func (UnimplementedNodeControlServer) Probe(context.Context, *ProbeRequest) (*Empty, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Probe not implemented")
@@ -201,6 +230,17 @@ func _NodeControl_Describe_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _NodeControl_WatchEnergy_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(WatchEnergyRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(NodeControlServer).WatchEnergy(m, &grpc.GenericServerStream[WatchEnergyRequest, EnergySample]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type NodeControl_WatchEnergyServer = grpc.ServerStreamingServer[EnergySample]
+
 func _NodeControl_Probe_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ProbeRequest)
 	if err := dec(in); err != nil {
@@ -243,7 +283,13 @@ var NodeControl_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _NodeControl_Probe_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "WatchEnergy",
+			Handler:       _NodeControl_WatchEnergy_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "grover.proto",
 }
 
@@ -899,6 +945,7 @@ const (
 	TransferControl_PrepareEndpoint_FullMethodName = "/grover.v1.TransferControl/PrepareEndpoint"
 	TransferControl_CloseEndpoint_FullMethodName   = "/grover.v1.TransferControl/CloseEndpoint"
 	TransferControl_PunchEndpoint_FullMethodName   = "/grover.v1.TransferControl/PunchEndpoint"
+	TransferControl_CheckIn_FullMethodName         = "/grover.v1.TransferControl/CheckIn"
 	TransferControl_StartJob_FullMethodName        = "/grover.v1.TransferControl/StartJob"
 	TransferControl_GetJob_FullMethodName          = "/grover.v1.TransferControl/GetJob"
 	TransferControl_ListJobs_FullMethodName        = "/grover.v1.TransferControl/ListJobs"
@@ -915,6 +962,7 @@ type TransferControlClient interface {
 	PrepareEndpoint(ctx context.Context, in *PrepareEndpointRequest, opts ...grpc.CallOption) (*TransferEndpoint, error)
 	CloseEndpoint(ctx context.Context, in *EndpointRef, opts ...grpc.CallOption) (*Empty, error)
 	PunchEndpoint(ctx context.Context, in *PunchEndpointRequest, opts ...grpc.CallOption) (*TransferEndpoint, error)
+	CheckIn(ctx context.Context, in *CheckInRequest, opts ...grpc.CallOption) (*Empty, error)
 	StartJob(ctx context.Context, in *StartJobRequest, opts ...grpc.CallOption) (*Job, error)
 	GetJob(ctx context.Context, in *GetJobRequest, opts ...grpc.CallOption) (*Job, error)
 	ListJobs(ctx context.Context, in *ListJobsRequest, opts ...grpc.CallOption) (*JobList, error)
@@ -957,6 +1005,16 @@ func (c *transferControlClient) PunchEndpoint(ctx context.Context, in *PunchEndp
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(TransferEndpoint)
 	err := c.cc.Invoke(ctx, TransferControl_PunchEndpoint_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *transferControlClient) CheckIn(ctx context.Context, in *CheckInRequest, opts ...grpc.CallOption) (*Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Empty)
+	err := c.cc.Invoke(ctx, TransferControl_CheckIn_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1049,6 +1107,7 @@ type TransferControlServer interface {
 	PrepareEndpoint(context.Context, *PrepareEndpointRequest) (*TransferEndpoint, error)
 	CloseEndpoint(context.Context, *EndpointRef) (*Empty, error)
 	PunchEndpoint(context.Context, *PunchEndpointRequest) (*TransferEndpoint, error)
+	CheckIn(context.Context, *CheckInRequest) (*Empty, error)
 	StartJob(context.Context, *StartJobRequest) (*Job, error)
 	GetJob(context.Context, *GetJobRequest) (*Job, error)
 	ListJobs(context.Context, *ListJobsRequest) (*JobList, error)
@@ -1075,6 +1134,9 @@ func (UnimplementedTransferControlServer) CloseEndpoint(context.Context, *Endpoi
 }
 func (UnimplementedTransferControlServer) PunchEndpoint(context.Context, *PunchEndpointRequest) (*TransferEndpoint, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method PunchEndpoint not implemented")
+}
+func (UnimplementedTransferControlServer) CheckIn(context.Context, *CheckInRequest) (*Empty, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CheckIn not implemented")
 }
 func (UnimplementedTransferControlServer) StartJob(context.Context, *StartJobRequest) (*Job, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method StartJob not implemented")
@@ -1168,6 +1230,24 @@ func _TransferControl_PunchEndpoint_Handler(srv interface{}, ctx context.Context
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(TransferControlServer).PunchEndpoint(ctx, req.(*PunchEndpointRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TransferControl_CheckIn_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CheckInRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TransferControlServer).CheckIn(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TransferControl_CheckIn_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TransferControlServer).CheckIn(ctx, req.(*CheckInRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1309,6 +1389,10 @@ var TransferControl_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "PunchEndpoint",
 			Handler:    _TransferControl_PunchEndpoint_Handler,
+		},
+		{
+			MethodName: "CheckIn",
+			Handler:    _TransferControl_CheckIn_Handler,
 		},
 		{
 			MethodName: "StartJob",

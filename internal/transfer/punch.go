@@ -27,6 +27,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -134,6 +135,40 @@ func (e *udpEndpoint) punch(ctx context.Context, peers []*net.UDPAddr) {
 	}()
 }
 
+const (
+	checkInFast      = 200 * time.Millisecond // until the relay has surely seen one
+	checkInFastFor   = 3 * time.Second
+	checkInKeepalive = 15 * time.Second
+)
+
+// checkIn sends check-in packets with secret from the data port to a relay,
+// often at first and then every 15 s until ctx ends. The relay sends this
+// session's data to wherever they come from, and the packets keep the
+// firewall/NAT entry for that address open.
+func (e *udpEndpoint) checkIn(ctx context.Context, relay *net.UDPAddr, secret []byte) error {
+	pkt, err := wire.EncodeUDPCheckIn(secret)
+	if err != nil {
+		return err
+	}
+	_, _ = e.conn.WriteToUDP(pkt, relay)
+	go func() {
+		started := time.Now()
+		for {
+			wait := checkInKeepalive
+			if time.Since(started) < checkInFastFor {
+				wait = checkInFast
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+				_, _ = e.conn.WriteToUDP(pkt, relay)
+			}
+		}
+	}()
+	return nil
+}
+
 // handleNAT answers the NAT traversal control packets that reach the data
 // port: PING with this endpoint's token gets a PONG, PUNCH_REQ with it makes
 // the port punch toward the listed addresses (then PUNCHED), and everything
@@ -194,7 +229,7 @@ var errNoSTUN = errors.New("no STUN servers configured on this node (stun_server
 // NAT), and connects them to peer on the same local ports. The destination
 // punches them when the CLI passes it their addresses.
 func openPunchedSockets(ports *dataport.Allocator, servers []string, peer *net.UDPAddr, token []byte, n int) (_ *punchedSockets, err error) {
-	if len(servers) == 0 {
+	if _, reachable := advertisedIPv4(ports); !reachable && len(servers) == 0 {
 		return nil, errNoSTUN
 	}
 	ps := &punchedSockets{peer: peer, token: token, servers: servers, ports: ports, every: keepaliveEvery,
@@ -203,16 +238,30 @@ func openPunchedSockets(ports *dataport.Allocator, servers []string, peer *net.U
 	if err != nil {
 		return nil, err
 	}
-	ps.ctrl, ps.data, ps.public, ps.varies = leases[0], leases[1:], public, varies
+	ps.ctrl, ps.data, ps.public, ps.varies = leases[0], leases[1:], ps.withAdvertised(leases, public), varies
 	for i := range ps.data {
 		ps.free <- i
 	}
 	return ps, nil
 }
 
-// open binds n sockets, asks STUN for each one's public address, and connects
-// them to the destination. With all set, the first asks every server and
-// varies reports whether they disagreed.
+// advertisedIPv4 is the node's data_advertise_host, which is set only where
+// the node can be reached at it (a public IP or a 1:1 NAT such as a floating
+// IP), so peers can send to it first.
+func advertisedIPv4(ports *dataport.Allocator) (netip.Addr, bool) {
+	host, err := netip.ParseAddr(ports.AdvertiseHost())
+	return host, err == nil && host.Is4()
+}
+
+// open binds n sockets, finds the address the destination should send to for
+// each, and connects them to the destination.
+//
+// A node that can be reached at its advertised address needs no STUN: the
+// destination simply sends first, to advertised-address:local-port, and this
+// socket's replies leave through the entry that creates. Only a node that
+// cannot be reached asks STUN (from each socket) where its packets appear; with
+// all set, the first socket asks every server and varies reports whether they
+// disagreed.
 func (ps *punchedSockets) open(n int, all bool) (leases []*dataport.Lease, public []netip.AddrPort, varies bool, err error) {
 	defer func() {
 		if err != nil {
@@ -227,6 +276,16 @@ func (ps *punchedSockets) open(n int, all bool) (leases []*dataport.Lease, publi
 			return leases, nil, false, err
 		}
 		leases = append(leases, l)
+	}
+	if host, ok := advertisedIPv4(ps.ports); ok {
+		public = make([]netip.AddrPort, n)
+		for i, l := range leases {
+			public[i] = netip.AddrPortFrom(host, uint16(l.Port))
+			if err := l.ConnectUDP(ps.peer); err != nil {
+				return leases, nil, false, err
+			}
+		}
+		return leases, public, false, nil
 	}
 	public = make([]netip.AddrPort, n)
 	ctx, cancel := context.WithTimeout(context.Background(), stunTimeout+time.Second)
@@ -281,6 +340,24 @@ func (ps *punchedSockets) size() int {
 	return len(ps.data)
 }
 
+// withAdvertised adds, for each socket, the node's advertised address with
+// the socket's local port, unless already listed. open already uses only
+// those when the node has an advertised address; this keeps growth and the
+// initial set consistent.
+func (ps *punchedSockets) withAdvertised(leases []*dataport.Lease, public []netip.AddrPort) []netip.AddrPort {
+	out := append([]netip.AddrPort(nil), public...)
+	host, err := netip.ParseAddr(ps.ports.AdvertiseHost())
+	if err != nil || !host.Is4() {
+		return out
+	}
+	for _, l := range leases {
+		if a := netip.AddrPortFrom(host, uint16(l.Port)); !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 func (ps *punchedSockets) publicAddrs() []netip.AddrPort {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -308,17 +385,18 @@ func (ps *punchedSockets) ensure(ctx context.Context, need int) error {
 	if err != nil {
 		return fmt.Errorf("open %d more punched sockets: %w", need-have, err)
 	}
+	public = ps.withAdvertised(leases, public)
 	fail := func(err error) error {
 		for _, l := range leases {
 			_ = l.Close()
 		}
 		return fmt.Errorf("punch %d more sockets: %w", len(leases), err)
 	}
-	// Sending first opens this side's NAT entry for each new socket.
-	hello := wire.EncodeUDPControl(wire.UDPPunch, 0, "")
-	for _, l := range leases {
-		_, _ = l.UDP.Write(hello)
-	}
+	// The destination punches first; only then do the new sockets send (their
+	// PINGs below). A socket sending first would, behind a NAT that picks a
+	// new port per destination (Chameleon's floating IPs), create an entry
+	// that the destination's punch to advertised-address:local-port then
+	// collides with and is dropped.
 	for start := 0; start < len(public); start += wire.MaxPunchAddrs {
 		if err := ps.requestPunch(ctx, public[start:min(start+wire.MaxPunchAddrs, len(public))]); err != nil {
 			return fail(err)

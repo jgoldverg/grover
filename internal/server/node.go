@@ -6,6 +6,9 @@ import (
 	"net/netip"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/jgoldverg/grover/internal/nodeinfo"
 	"github.com/jgoldverg/grover/internal/pb"
 )
@@ -85,5 +88,48 @@ func (s *Server) health(sess *pb.RouteSession) {
 	}
 	if err := s.Transfers.PunchedHealth(id); err != nil {
 		sess.State, sess.Error = pb.RuntimeState_RUNTIME_STATE_FAILED, err.Error()
+	}
+}
+
+// watchEnergy sends the node's power every interval until the client leaves.
+// It reads the counters itself (a few small sysfs files), independent of the
+// energy log groverd keeps.
+func (s *Server) watchEnergy(req *pb.WatchEnergyRequest, stream pb.NodeControl_WatchEnergyServer) error {
+	if s.monitor == nil {
+		return status.Error(codes.FailedPrecondition, "energy monitoring is off on this node (no RAPL, or groverd runs without --energy-monitor)")
+	}
+	interval := time.Duration(req.GetIntervalMs()) * time.Millisecond
+	if interval == 0 {
+		interval = time.Second
+	}
+	interval = max(interval, 200*time.Millisecond)
+	domains, ranges := s.monitor.Domains(), s.monitor.Ranges()
+	prev, _, _, err := s.monitor.ReadEnergyValues()
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "read RAPL counters: %v", err)
+	}
+	prevAt := time.Now()
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stream.Context().Done():
+			return nil
+		case <-tick.C:
+		}
+		cur, _, _, err := s.monitor.ReadEnergyValues()
+		if err != nil {
+			return status.Errorf(codes.Unavailable, "read RAPL counters: %v", err)
+		}
+		now := time.Now()
+		watts, total := s.monitor.Watts(prev, cur, ranges, now.Sub(prevAt))
+		prev, prevAt = cur, now
+		sample := &pb.EnergySample{TimestampUnixNano: now.UnixNano(), TotalWatts: total, RunningJobs: s.status().GetRunningJobs()}
+		for i, d := range domains {
+			sample.Domains = append(sample.Domains, &pb.DomainPower{Name: d.Name, Watts: watts[i]})
+		}
+		if err := stream.Send(sample); err != nil {
+			return err
+		}
 	}
 }

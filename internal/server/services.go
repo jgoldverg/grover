@@ -30,6 +30,10 @@ func (t *transferService) PunchEndpoint(ctx context.Context, req *pb.PunchEndpoi
 	return t.s.Transfers.PunchEndpoint(ctx, req.GetEndpointId(), req.GetPeers())
 }
 
+func (t *transferService) CheckIn(_ context.Context, req *pb.CheckInRequest) (*pb.Empty, error) {
+	return empty, t.s.Transfers.CheckIn(req.GetEndpointId(), req.GetRelay(), req.GetSecret())
+}
+
 func (t *transferService) StartJob(ctx context.Context, req *pb.StartJobRequest) (*pb.Job, error) {
 	return t.s.Transfers.StartJob(ctx, req)
 }
@@ -100,6 +104,10 @@ func (n *nodeService) GetStatus(context.Context, *pb.Empty) (*pb.NodeStatus, err
 
 func (n *nodeService) Describe(ctx context.Context, _ *pb.Empty) (*pb.NodeDescription, error) {
 	return n.s.describe(ctx), nil
+}
+
+func (n *nodeService) WatchEnergy(req *pb.WatchEnergyRequest, stream pb.NodeControl_WatchEnergyServer) error {
+	return n.s.watchEnergy(req, stream)
 }
 
 func (n *nodeService) Probe(ctx context.Context, req *pb.ProbeRequest) (*pb.Empty, error) {

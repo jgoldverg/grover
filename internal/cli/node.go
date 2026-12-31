@@ -176,6 +176,10 @@ func shortError(err error) string {
 	if _, after, ok := strings.Cut(msg, "unreachable: "); ok {
 		msg = after // the node's name and address are already on the row
 	}
+	// ssh -W connected to the host, but nothing listens on the control port.
+	if strings.Contains(err.Error(), "open failed: connect failed") {
+		return "ssh works, but groverd is not running there (nothing listens on its control port)"
+	}
 	for _, l := range lines {
 		if strings.HasPrefix(strings.TrimSpace(l), "ssh:") {
 			msg = strings.TrimSpace(l)
@@ -217,7 +221,9 @@ func nodeInfo(a *app) *cobra.Command {
 func printDescription(w io.Writer, name string, d *pb.NodeDescription) {
 	st := d.GetStatus()
 	t := table(w)
-	row := func(label, format string, args ...any) { fmt.Fprintf(t, "%s\t"+format+"\n", append([]any{label}, args...)...) }
+	row := func(label, format string, args ...any) {
+		fmt.Fprintf(t, "%s\t"+format+"\n", append([]any{label}, args...)...)
+	}
 	b := st.GetBuild()
 	row("node", "%s (%s)   build %s, %s %s/%s   up %s", name, dash(st.GetHostname()), buildLabel(b), b.GetGoVersion(),
 		b.GetOs(), b.GetArch(), formatDuration(time.Since(time.Unix(0, st.GetStartedAtUnixNano())).Round(time.Second)))

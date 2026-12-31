@@ -279,6 +279,27 @@ func (m *endpoints) Punch(ctx context.Context, id string, peers []*pb.DataEndpoi
 	return proto2(ep.pb), nil
 }
 
+// CheckIn makes a destination UDP endpoint check in with a relay (see
+// CheckInRequest) until the endpoint closes.
+func (m *endpoints) CheckIn(id string, relay *pb.DataEndpoint, secret []byte) error {
+	ep := m.get(id)
+	if ep == nil {
+		return fmt.Errorf("endpoint %q: %w", id, ErrNotFound)
+	}
+	if ep.udp == nil {
+		return fmt.Errorf("%w: endpoint %q is not a UDP destination", ErrInvalid, id)
+	}
+	addr, err := net.ResolveUDPAddr("udp4", endpointAddr(relay))
+	if err != nil || relay.GetPort() == 0 {
+		return fmt.Errorf("%w: relay address %q: %v", ErrInvalid, endpointAddr(relay), err)
+	}
+	if err := ep.udp.checkIn(ep.ctx, addr, secret); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	slog.Info("checking in with relay", "endpoint_id", id, "session_id", ep.pb.SessionId, "relay", addr.String())
+	return nil
+}
+
 // ProbePunched checks that a punched endpoint still reaches its destination.
 func (m *endpoints) ProbePunched(ctx context.Context, id string) error {
 	ps, err := m.punchedSockets(id)
