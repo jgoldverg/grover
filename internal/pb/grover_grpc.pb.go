@@ -34,6 +34,7 @@ const (
 	NodeControl_GetStatus_FullMethodName   = "/grover.v1.NodeControl/GetStatus"
 	NodeControl_Describe_FullMethodName    = "/grover.v1.NodeControl/Describe"
 	NodeControl_WatchEnergy_FullMethodName = "/grover.v1.NodeControl/WatchEnergy"
+	NodeControl_GetPower_FullMethodName    = "/grover.v1.NodeControl/GetPower"
 	NodeControl_Probe_FullMethodName       = "/grover.v1.NodeControl/Probe"
 )
 
@@ -47,6 +48,9 @@ type NodeControlClient interface {
 	// WatchEnergy streams the node's power until the client leaves. Fails with
 	// FAILED_PRECONDITION where energy monitoring is off.
 	WatchEnergy(ctx context.Context, in *WatchEnergyRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[EnergySample], error)
+	// GetPower streams the node's recorded power for a time window. Fails with
+	// FAILED_PRECONDITION where energy monitoring is off.
+	GetPower(ctx context.Context, in *PowerRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[PowerBatch], error)
 	// Probe checks, from this node, that a Grover data endpoint answers at target.
 	Probe(ctx context.Context, in *ProbeRequest, opts ...grpc.CallOption) (*Empty, error)
 }
@@ -108,6 +112,25 @@ func (c *nodeControlClient) WatchEnergy(ctx context.Context, in *WatchEnergyRequ
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type NodeControl_WatchEnergyClient = grpc.ServerStreamingClient[EnergySample]
 
+func (c *nodeControlClient) GetPower(ctx context.Context, in *PowerRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[PowerBatch], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &NodeControl_ServiceDesc.Streams[1], NodeControl_GetPower_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[PowerRequest, PowerBatch]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type NodeControl_GetPowerClient = grpc.ServerStreamingClient[PowerBatch]
+
 func (c *nodeControlClient) Probe(ctx context.Context, in *ProbeRequest, opts ...grpc.CallOption) (*Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Empty)
@@ -128,6 +151,9 @@ type NodeControlServer interface {
 	// WatchEnergy streams the node's power until the client leaves. Fails with
 	// FAILED_PRECONDITION where energy monitoring is off.
 	WatchEnergy(*WatchEnergyRequest, grpc.ServerStreamingServer[EnergySample]) error
+	// GetPower streams the node's recorded power for a time window. Fails with
+	// FAILED_PRECONDITION where energy monitoring is off.
+	GetPower(*PowerRequest, grpc.ServerStreamingServer[PowerBatch]) error
 	// Probe checks, from this node, that a Grover data endpoint answers at target.
 	Probe(context.Context, *ProbeRequest) (*Empty, error)
 	mustEmbedUnimplementedNodeControlServer()
@@ -151,6 +177,9 @@ func (UnimplementedNodeControlServer) Describe(context.Context, *Empty) (*NodeDe
 }
 func (UnimplementedNodeControlServer) WatchEnergy(*WatchEnergyRequest, grpc.ServerStreamingServer[EnergySample]) error {
 	return status.Errorf(codes.Unimplemented, "method WatchEnergy not implemented")
+}
+func (UnimplementedNodeControlServer) GetPower(*PowerRequest, grpc.ServerStreamingServer[PowerBatch]) error {
+	return status.Errorf(codes.Unimplemented, "method GetPower not implemented")
 }
 func (UnimplementedNodeControlServer) Probe(context.Context, *ProbeRequest) (*Empty, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Probe not implemented")
@@ -241,6 +270,17 @@ func _NodeControl_WatchEnergy_Handler(srv interface{}, stream grpc.ServerStream)
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type NodeControl_WatchEnergyServer = grpc.ServerStreamingServer[EnergySample]
 
+func _NodeControl_GetPower_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(PowerRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(NodeControlServer).GetPower(m, &grpc.GenericServerStream[PowerRequest, PowerBatch]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type NodeControl_GetPowerServer = grpc.ServerStreamingServer[PowerBatch]
+
 func _NodeControl_Probe_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ProbeRequest)
 	if err := dec(in); err != nil {
@@ -287,6 +327,11 @@ var NodeControl_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "WatchEnergy",
 			Handler:       _NodeControl_WatchEnergy_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "GetPower",
+			Handler:       _NodeControl_GetPower_Handler,
 			ServerStreams: true,
 		},
 	},

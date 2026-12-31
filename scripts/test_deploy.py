@@ -85,7 +85,7 @@ class InstallTests(Base):
 
     def test_energy_and_public_address_flags(self):
         script = deploy.install_script({}, energy=True, advertise="198.51.100.2")
-        self.assertIn("--energy-monitor", script)
+        self.assertIn("--energy-monitor --energy-sample-ms 100", script)
         self.assertIn("--data-advertise-host 198.51.100.2", script)
         self.assertIn("chmod a+r /sys/class/powercap", script)
         self.assertIn("modprobe intel_rapl_msr", script)            # driver loaded now

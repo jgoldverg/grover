@@ -3,9 +3,11 @@ package transfer
 import (
 	"encoding/csv"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -204,13 +206,19 @@ func openNodeEnergyLog(base string, monitor *energy.RAPLMonitor) (*nodeEnergyLog
 		return nil, err
 	}
 	path := filepath.Join(base, EnergyFile)
+	header := append([]string{"timestamp_ns", "tick", "active_job_count", "job_id", "route_id"}, monitor.EnergyColumnNames()...)
+	// Rows are appended across restarts, so they must match the file's header.
+	// If the RAPL domains differ (other hardware, or a fixed domain list), the
+	// old file is set aside rather than mixed with rows of another layout.
+	if err := setAsideIfHeaderDiffers(path, header); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
 	l := &nodeEnergyLog{path: path, file: f, writer: csv.NewWriter(f), monitor: monitor}
 	if info, err := f.Stat(); err == nil && info.Size() == 0 {
-		header := append([]string{"timestamp_ns", "tick", "active_job_count", "job_id", "route_id"}, monitor.EnergyColumnNames()...)
 		if err := l.writer.Write(header); err != nil {
 			_ = f.Close()
 			return nil, err
@@ -218,6 +226,29 @@ func openNodeEnergyLog(base string, monitor *energy.RAPLMonitor) (*nodeEnergyLog
 		l.writer.Flush()
 	}
 	return l, nil
+}
+
+// setAsideIfHeaderDiffers renames an existing log whose first line is not
+// header to <name>.<time>.csv.
+func setAsideIfHeaderDiffers(path string, header []string) error {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	first, err := csv.NewReader(f).Read()
+	f.Close()
+	if err == io.EOF || (err == nil && slices.Equal(first, header)) {
+		return nil
+	}
+	kept := strings.TrimSuffix(path, ".csv") + "." + time.Now().UTC().Format("20060102T150405") + ".csv"
+	if rerr := os.Rename(path, kept); rerr != nil {
+		return rerr
+	}
+	slog.Warn("energy log layout changed; old log set aside", "path", path, "kept", kept)
+	return nil
 }
 
 func (l *nodeEnergyLog) append(now time.Time, jobIDs, routeIDs []string) {

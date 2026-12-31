@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/jgoldverg/grover/internal/history"
 	"github.com/jgoldverg/grover/internal/nodeinfo"
 	"github.com/jgoldverg/grover/internal/pb"
 )
@@ -132,4 +133,51 @@ func (s *Server) watchEnergy(req *pb.WatchEnergyRequest, stream pb.NodeControl_W
 			return err
 		}
 	}
+}
+
+const powerBatch = 4096 // samples per message: well under gRPC's 4 MiB limit
+
+// getPower streams the node's recorded power for a window, from the energy
+// log: each sample's watts are the average since the previous row, with
+// counter wraps handled as in watchEnergy.
+func (s *Server) getPower(req *pb.PowerRequest, stream pb.NodeControl_GetPowerServer) error {
+	if s.monitor == nil {
+		return status.Error(codes.FailedPrecondition, "energy monitoring is off on this node (no RAPL, or groverd runs without --energy-monitor)")
+	}
+	if req.GetUntilUnixNano() <= req.GetSinceUnixNano() {
+		return status.Error(codes.InvalidArgument, "until must be after since")
+	}
+	domains, ranges := s.monitor.Domains(), s.monitor.Ranges()
+	var prev *history.NodeEnergyRow
+	batch := &pb.PowerBatch{}
+	err := s.History.NodeEnergy(req.GetSinceUnixNano(), req.GetUntilUnixNano(), func(row history.NodeEnergyRow) error {
+		if len(row.Counters) != len(domains) {
+			return status.Errorf(codes.FailedPrecondition, "energy log has %d domains, this node %d (the log predates a change; see energy.*.csv)",
+				len(row.Counters), len(domains))
+		}
+		if prev != nil {
+			watts, total := s.monitor.Watts(prev.Counters, row.Counters, ranges, time.Duration(row.UnixNano-prev.UnixNano))
+			sample := &pb.EnergySample{TimestampUnixNano: row.UnixNano, TotalWatts: total, RunningJobs: uint32(row.ActiveJobs)}
+			for i, d := range domains {
+				sample.Domains = append(sample.Domains, &pb.DomainPower{Name: d.Name, Watts: watts[i]})
+			}
+			batch.Samples = append(batch.Samples, sample)
+			if len(batch.Samples) == powerBatch {
+				if err := stream.Send(batch); err != nil {
+					return err
+				}
+				batch = &pb.PowerBatch{}
+			}
+		}
+		r := row
+		prev = &r
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(batch.Samples) > 0 {
+		return stream.Send(batch)
+	}
+	return nil
 }

@@ -46,6 +46,9 @@ CONTROL_PORT = 22444
 DATA_PORTS = (30000, 30199)
 LINUX_BIN = ROOT / "bin/linux-amd64"
 LAUNCHD_LABEL = "org.grover.groverd"
+# RAPL counters update about every millisecond; 100 ms samples resolve
+# transfers of a few seconds (GreenTransferScheduler's are often 2-5 s).
+ENERGY_SAMPLE_MS = 100
 INVENTORY_VERSION = 1
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
 
@@ -80,7 +83,7 @@ def unit(energy=False, advertise=""):
     """The systemd service, as a shell here-document body: ${USER} and ${HOME}
     are filled in on the node by the account doing the install, so the same
     unit fits ubuntu (FABRIC), cc (Chameleon) and /users/<you> (CloudLab)."""
-    extra = " \\\n  --energy-monitor" if energy else ""
+    extra = f" \\\n  --energy-monitor --energy-sample-ms {ENERGY_SAMPLE_MS}" if energy else ""
     if advertise:
         extra += f" \\\n  --data-advertise-host {advertise}"
     pre = RAPL_READABLE + "\n" if energy else ""
@@ -201,7 +204,7 @@ if [ ! -f "$HOME/.grover/server_config.toml" ]; then
 {HOME_CONFIG}GROVER_EOF
   echo "note: wrote $HOME/.grover/server_config.toml"
 fi
-tmux new-session -d -s groverd "$HOME/grover/bin/groverd --config $HOME/.grover/server_config.toml{' --energy-monitor' if energy else ''} 2>&1 | tee -a $HOME/.grover/groverd.log"
+tmux new-session -d -s groverd "$HOME/grover/bin/groverd --config $HOME/.grover/server_config.toml{f' --energy-monitor --energy-sample-ms {ENERGY_SAMPLE_MS}' if energy else ''} 2>&1 | tee -a $HOME/.grover/groverd.log"
 for _ in $(seq 20); do
   if bash -c '</dev/tcp/127.0.0.1/{CONTROL_PORT}' 2>/dev/null; then
     echo "note: running in tmux; attach with: tmux attach -t groverd"; exit 0

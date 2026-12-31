@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -156,5 +158,34 @@ func TestSocketsNeeded(t *testing.T) {
 		if got := socketsNeeded(tuning.Tuning{Concurrency: c.conc, Parallelism: c.par}, c.files); got != c.want {
 			t.Fatalf("%+v: got %d, want %d", c, got, c.want)
 		}
+	}
+}
+
+func TestEnergyLogSetAsideWhenLayoutChanges(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/energy.csv"
+	if err := os.WriteFile(path, []byte("timestamp_ns,tick,active_job_count,job_id,route_id,energy_uj_pkg,energy_uj_dram,energy_uj_dram_1\n1,0,0,,,5,6,7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	header := []string{"timestamp_ns", "tick", "active_job_count", "job_id", "route_id", "energy_uj_pkg", "energy_uj_dram"}
+	if err := setAsideIfHeaderDiffers(path, header); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("a log with another layout should have been moved")
+	}
+	kept, _ := filepath.Glob(dir + "/energy.*.csv")
+	if len(kept) != 1 {
+		t.Fatalf("set-aside files: %v", kept)
+	}
+	// A matching header is kept in place.
+	if err := os.WriteFile(path, []byte(strings.Join(header, ",")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := setAsideIfHeaderDiffers(path, header); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("a log with the same layout should stay")
 	}
 }

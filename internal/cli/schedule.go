@@ -2,12 +2,17 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,9 +20,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/jgoldverg/grover/internal/client"
+	"github.com/jgoldverg/grover/internal/nodeinfo"
 	"github.com/jgoldverg/grover/internal/orchestrate"
 	"github.com/jgoldverg/grover/internal/pb"
+	"github.com/jgoldverg/grover/internal/routes"
 	"github.com/jgoldverg/grover/internal/transfer"
 	"github.com/jgoldverg/grover/internal/tuning"
 )
@@ -27,223 +33,421 @@ func scheduleCommand(a *app) *cobra.Command {
 		Use:   "schedule",
 		Short: "Run GreenTransferScheduler CSV schedules, or queue future transfers",
 	}
-	cmd.AddCommand(scheduleRun(a), scheduleAdd(a), scheduleList(a), scheduleRunPending(a))
+	cmd.AddCommand(scheduleRun(a), scheduleResults(a), scheduleAdd(a), scheduleList(a), scheduleRunPending(a))
 	return cmd
 }
 
 // ---------------------------------------------------------------- CSV schedules
 
 type scheduleRunOpts struct {
-	routeKey, route, dest, protocol string
-	limit, offset                   int
-	dryRun, keepGoing, keep         bool
-	timeScale                       float64
-	tune                            tuningFlags
+	runDir, protocol, destDir string
+	dryRun, stopOnError       bool
+	tune                      tuningFlags
 }
 
 func scheduleRun(a *app) *cobra.Command {
 	o := &scheduleRunOpts{}
 	cmd := &cobra.Command{
 		Use:   "run <schedule.csv>",
-		Short: "Execute schedule rows as synthetic transfers over a route",
-		Long: `Each CSV row becomes one synthetic transfer of allocated_bytes over the route, to
---destination from the route's other end. Rows are
-grouped by forecast slot (forecast_id x slot_duration_seconds) and each slot
-starts at its scheduled offset; rows within a slot run one after another.
+		Short: "Run a GreenTransferScheduler schedule in real time",
+		Long: `Runs every row of a GreenTransferScheduler schedule CSV at its start_time_utc,
+one at a time: a synthetic transfer of allocated_bytes with flow_count streams,
+from source_node to destination_node over the Grover route named by the row's
+route (e.g. tacc_buff, slc_uc_buff). A row that cannot start on time (the
+previous one overran, or the run started late) starts as soon as it can, and
+its delay is recorded.
 
-Required columns: job_id, route, allocated_bytes.
-Optional: forecast_id, slot_duration_seconds, flow_count (streams per file), and
-anything else, which is kept as metadata.
+Everything about the run is kept in --run-dir: manifest.json (the schedule,
+its checksum, settings) and results.jsonl (one line per finished row: planned
+and actual times, the Grover job, bytes, state). Running the same command again
+resumes: rows already recorded are skipped, and a row whose job is still
+running is picked up. "grover schedule results <run-dir>" then adds each node's
+energy per row.
 
-Output lands at <destination>/schedule/<route-key>/job-<job_id>.bin and is
-deleted after each row unless --keep-data is set.`,
+Required columns: job_id, route, source_node, destination_node,
+allocated_bytes, start_time_utc. Optional: forecast_id, flow_count,
+expected_end_time_utc; any other column is kept.`,
+		Example: `  grover schedule run plan.csv --run-dir runs/agmilp-1
+  grover schedule run plan.csv --run-dir runs/agmilp-1 --dry-run`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error { return runScheduleCSV(cmd, a, o, args[0]) },
+		RunE: func(cmd *cobra.Command, args []string) error { return runSchedule(cmd, a, o, args[0]) },
 	}
 	f := cmd.Flags()
-	f.StringVar(&o.routeKey, "route-key", "", "schedule route key to execute (rows whose 'route' column matches)")
-	f.StringVar(&o.route, "route", "", "Grover route to run on (default: the route key)")
-	f.StringVar(&o.dest, "destination", "", "where to write, as node:/dir; the route's other end sends")
+	f.StringVar(&o.runDir, "run-dir", "", "directory for this run's manifest and results (required; reuse it to resume)")
 	f.StringVar(&o.protocol, "protocol", "tcp", "data protocol: tcp|udp")
-	f.IntVar(&o.limit, "limit", 0, "maximum matching rows (0 = all)")
-	f.IntVar(&o.offset, "offset", 0, "skip this many matching rows")
-	f.BoolVar(&o.dryRun, "dry-run", false, "print the plan without starting jobs")
-	f.BoolVar(&o.keepGoing, "continue-on-error", false, "keep running after a failed row")
-	f.BoolVar(&o.keep, "keep-data", false, "keep synthetic output files")
-	f.Float64Var(&o.timeScale, "time-scale", 1, "scale slot delays; 1 = real time, 0 = run all slots back to back")
+	f.StringVar(&o.destDir, "destination-dir", transfer.Discard, "where the destination writes (an absolute dir, or discard:// to store nothing)")
+	f.BoolVar(&o.dryRun, "dry-run", false, "check routes and nodes and print the plan, without starting jobs")
+	f.BoolVar(&o.stopOnError, "stop-on-error", false, "stop at the first failed row (default: record it and go on)")
 	o.tune.register(f)
 	return cmd
 }
 
 type scheduleRow struct {
+	Key            string // unique per row: job_id, forecast_id, and an index when both repeat
 	JobID          string
+	ForecastID     string
 	RouteKey       string
+	Source         string
+	Destination    string
 	AllocatedBytes uint64
 	FlowCount      int
-	ForecastIndex  int
-	SlotDuration   time.Duration
+	Start          time.Time
+	ExpectedEnd    time.Time
 	Raw            map[string]string
 }
 
-func (r scheduleRow) offset() time.Duration {
-	if r.ForecastIndex <= 1 || r.SlotDuration <= 0 {
-		return 0
-	}
-	return time.Duration(r.ForecastIndex-1) * r.SlotDuration
+// scheduleManifest identifies a run: which schedule and how it is run.
+type scheduleManifest struct {
+	RunID       string    `json:"run_id"`
+	Schedule    string    `json:"schedule"`
+	SHA256      string    `json:"sha256"`
+	Rows        int       `json:"rows"`
+	Protocol    string    `json:"protocol"`
+	Destination string    `json:"destination_dir"`
+	Tuning      string    `json:"tuning"`
+	CLIBuild    string    `json:"cli_build"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
-func runScheduleCSV(cmd *cobra.Command, a *app, o *scheduleRunOpts, csvPath string) error {
+// scheduleResult is one finished row, as written to results.jsonl.
+type scheduleResult struct {
+	Key            string    `json:"row_key"`
+	JobID          string    `json:"job_id"`
+	ForecastID     string    `json:"forecast_id,omitempty"`
+	Route          string    `json:"route"`
+	Source         string    `json:"source"`
+	Relays         []string  `json:"relays,omitempty"`
+	Destination    string    `json:"destination"`
+	Protocol       string    `json:"protocol"`
+	AllocatedBytes uint64    `json:"allocated_bytes"`
+	FlowCount      int       `json:"flow_count"`
+	PlannedStart   time.Time `json:"planned_start"`
+	PlannedEnd     time.Time `json:"planned_end,omitzero"`
+	GroverJob      string    `json:"grover_job"`
+	SessionID      string    `json:"session_id"`
+	ActualStart    time.Time `json:"actual_start,omitzero"`
+	ActualEnd      time.Time `json:"actual_end,omitzero"`
+	StartDelay     float64   `json:"start_delay_s"`
+	State          string    `json:"state"`
+	BytesDone      uint64    `json:"bytes_done"`
+	ThroughputBps  float64   `json:"throughput_bps"`
+	Error          string    `json:"error,omitempty"`
+}
+
+func runSchedule(cmd *cobra.Command, a *app, o *scheduleRunOpts, csvPath string) error {
 	ctx, out := cmd.Context(), cmd.OutOrStdout()
-	if o.routeKey == "" {
-		return errorf("--route-key is required")
+	if o.runDir == "" {
+		return errorf("--run-dir is required (it holds the run's results and lets it resume)")
 	}
-	dst, err := parseLocation(o.dest)
-	if err != nil || dst.Node == "" {
-		return errorf("--destination must be node:/absolute/dir")
-	}
-	if o.timeScale < 0 {
-		return errorf("--time-scale must be >= 0")
+	protocol, err := routes.ParseProtocol(o.protocol)
+	if err != nil {
+		return err
 	}
 	base, err := o.tune.tuning()
 	if err != nil {
 		return err
 	}
-	f, err := os.Open(csvPath)
+	raw, err := os.ReadFile(csvPath)
 	if err != nil {
 		return err
 	}
-	rows, err := parseScheduleRows(f, csvPath)
-	f.Close()
+	rows, err := parseScheduleRows(strings.NewReader(string(raw)), csvPath)
 	if err != nil {
 		return err
 	}
-	selected, matched := selectScheduleRows(rows, o.routeKey, o.offset, o.limit)
-	if matched == 0 {
-		return errorf("no rows with route %q in %s", o.routeKey, csvPath)
+	if len(rows) == 0 {
+		return errorf("%s has no rows to run", csvPath)
 	}
-	routeName := o.route
-	if routeName == "" {
-		routeName = o.routeKey
-	}
-	var (
-		spec orchestrate.Spec
-		src  *client.Conn
-	)
-	if !o.dryRun {
-		r, err := a.route(ctx, routeName)
-		if err != nil {
-			return err
-		}
-		dstAddr, err := a.pool.Addr(dst.Node)
-		if err != nil {
-			return err
-		}
-		sender := r.A
-		if dstAddr == r.A {
-			sender = r.B
-		}
-		if src, spec, err = a.onRoute(ctx, routeName, []location{{Node: sender}}, dst, o.protocol); err != nil {
-			return err
-		}
-	}
-	started := time.Now()
-	failed := 0
-	for _, slot := range scheduleSlots(selected) {
-		if !o.dryRun {
-			if err := sleepUntil(ctx, started.Add(time.Duration(float64(slot.offset)*o.timeScale))); err != nil {
-				return err
-			}
-		}
-		fmt.Fprintf(out, "slot +%s: %d rows\n", slot.offset, len(slot.rows))
-		for _, row := range slot.rows {
-			rel := path.Join("schedule", transfer.SafeName(row.RouteKey), "job-"+transfer.SafeName(row.JobID)+".bin")
-			t := base
-			if row.FlowCount > 0 {
-				t.Parallelism = uint32(row.FlowCount)
-			}
-			fmt.Fprintf(out, "  row %s: %s, parallelism %d -> %s/%s\n", row.JobID, formatBytes(row.AllocatedBytes), t.Parallelism, dst.Path, rel)
-			if o.dryRun {
-				continue
-			}
-			if err := runScheduleRow(ctx, a, out, spec, src, row, path.Join(dst.Path, rel), rel, dst.Path, o.keep, t); err != nil {
-				failed++
-				fmt.Fprintf(out, "  row %s FAILED: %v\n", row.JobID, err)
-				if !o.keepGoing {
-					return err
-				}
-			}
-		}
-	}
-	if failed > 0 {
-		return errorf("%d of %d rows failed", failed, len(selected))
-	}
-	return nil
-}
+	sum := sha256.Sum256(raw)
 
-func runScheduleRow(ctx context.Context, a *app, out io.Writer, spec orchestrate.Spec, src *client.Conn, row scheduleRow, file, rel, dir string, keep bool, t tuning.Tuning) error {
-	s, err := orchestrate.Acquire(ctx, a.pool, spec)
+	// Check every route and node before anything runs.
+	plans, err := a.planSchedule(ctx, rows, protocol)
 	if err != nil {
 		return err
 	}
-	jobID := fmt.Sprintf("schedule-%s-%s-%d", transfer.SafeName(row.RouteKey), transfer.SafeName(row.JobID), time.Now().Unix())
-	job, err := src.Transfers.StartJob(ctx, &pb.StartJobRequest{
-		JobId: jobID, SessionId: s.SessionId, Destination: dir,
-		Sources: []string{transfer.SyntheticSource(row.AllocatedBytes, rel)}, Tuning: t.PB(),
+	first, last := rows[0].Start, rows[len(rows)-1].Start
+	fmt.Fprintf(out, "%d rows over %d routes, %s to %s (%s)\n", len(rows), len(plans),
+		first.UTC().Format(time.RFC3339), last.UTC().Format(time.RFC3339), last.Sub(first).Round(time.Second))
+	if wait := time.Until(first); wait > 0 {
+		fmt.Fprintf(out, "first row starts in %s\n", wait.Round(time.Second))
+	} else {
+		fmt.Fprintf(out, "first row was due %s ago; rows run late are recorded with their delay\n", (-wait).Round(time.Second))
+	}
+	if o.dryRun {
+		for _, key := range sortedKeys(plans) {
+			p := plans[key]
+			fmt.Fprintf(out, "  %-24s %s -> %s%s  (%d rows)\n", key, a.cfg.NameOf(p.spec.Source), a.cfg.NameOf(p.spec.Destination),
+				viaNames(a, p.spec.Via), p.rows)
+		}
+		return nil
+	}
+
+	man, done, err := openScheduleRun(o.runDir, scheduleManifest{
+		Schedule: csvPath, SHA256: hex.EncodeToString(sum[:]), Rows: len(rows), Protocol: protoName(protocol),
+		Destination: o.destDir, Tuning: tuningLabel(base), CLIBuild: buildLabel(nodeinfo.Build()), CreatedAt: time.Now().UTC(),
 	})
 	if err != nil {
 		return err
 	}
-	final, err := orchestrate.Watch(ctx, src, job.JobId, time.Second, pb.FileView_FILE_VIEW_NONE, nil)
+	if len(done) > 0 {
+		fmt.Fprintf(out, "resuming run %s: %d of %d rows already recorded\n", man.RunID, len(done), len(rows))
+	}
+	results, err := os.OpenFile(filepath.Join(o.runDir, "results.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "  row %s: job %s %s in %s (%s)\n", row.JobID, final.JobId, stateName(final.State),
-		formatDuration(jobElapsed(final)), formatRate(final.AverageBps))
-	if !keep {
-		if dst, err := a.conn(ctx, spec.Destination); err == nil {
-			if _, err := dst.Transfers.DeletePath(ctx, &pb.DeletePathRequest{Path: file}); err != nil {
-				fmt.Fprintf(out, "  row %s: cleanup failed: %v\n", row.JobID, err)
+	defer results.Close()
+
+	failed := 0
+	for _, row := range rows {
+		if done[row.Key] {
+			continue
+		}
+		if err := sleepUntil(ctx, row.Start); err != nil {
+			return err
+		}
+		res := a.runScheduleRow(ctx, plans[row.RouteKey], man.RunID, row, o.destDir, base)
+		line, _ := json.Marshal(res)
+		if _, err := results.Write(append(line, '\n')); err != nil {
+			return fmt.Errorf("record row %s: %w", row.Key, err)
+		}
+		status := fmt.Sprintf("%s in %s (%s)", res.State, res.ActualEnd.Sub(res.ActualStart).Round(time.Millisecond), formatRate(res.ThroughputBps))
+		if res.StartDelay > 1 {
+			status += fmt.Sprintf(", started %.1fs late", res.StartDelay)
+		}
+		fmt.Fprintf(out, "%s  row %s  %s  %s  %s\n", time.Now().Format("15:04:05"), row.Key, row.RouteKey, formatBytes(row.AllocatedBytes), status)
+		if res.State != stateName(pb.RuntimeState_RUNTIME_STATE_DONE) {
+			failed++
+			fmt.Fprintf(out, "  row %s failed: %s\n", row.Key, res.Error)
+			if o.stopOnError {
+				return errorf("row %s failed: %s", row.Key, res.Error)
 			}
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
-	if final.State != pb.RuntimeState_RUNTIME_STATE_DONE {
-		return errors.New(final.Error)
+	if failed > 0 {
+		return errorf("%d rows failed; see %s", failed, filepath.Join(o.runDir, "results.jsonl"))
 	}
+	fmt.Fprintf(out, "all rows recorded in %s; next: grover schedule results %s\n", filepath.Join(o.runDir, "results.jsonl"), o.runDir)
 	return nil
 }
 
-type scheduleSlot struct {
-	offset time.Duration
-	rows   []scheduleRow
+// routePlan is how one schedule route is run: its Grover route and the spec
+// for the direction the schedule sends.
+type routePlan struct {
+	route *pb.Route
+	spec  orchestrate.Spec
+	src   string // source control address
+	rows  int
 }
 
-func scheduleSlots(rows []scheduleRow) []scheduleSlot {
-	by := map[time.Duration][]scheduleRow{}
-	for _, r := range rows {
-		by[r.offset()] = append(by[r.offset()], r)
-	}
-	out := make([]scheduleSlot, 0, len(by))
-	for off, rs := range by {
-		out = append(out, scheduleSlot{off, rs})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].offset < out[j].offset })
-	return out
-}
-
-func selectScheduleRows(rows []scheduleRow, key string, offset, limit int) ([]scheduleRow, int) {
-	matched := 0
-	var out []scheduleRow
-	for _, r := range rows {
-		if r.RouteKey != key {
+func (a *app) planSchedule(ctx context.Context, rows []scheduleRow, protocol pb.DataProtocol) (map[string]*routePlan, error) {
+	plans := map[string]*routePlan{}
+	var problems []string
+	for _, row := range rows {
+		if p := plans[row.RouteKey]; p != nil {
+			if p.spec.Source != mustAddr(a, row.Source) || p.spec.Destination != mustAddr(a, row.Destination) {
+				problems = append(problems, fmt.Sprintf("route %s: rows disagree on source/destination", row.RouteKey))
+			}
+			p.rows++
 			continue
 		}
-		matched++
-		if matched <= offset || (limit > 0 && len(out) >= limit) {
+		r, err := a.route(ctx, row.RouteKey)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("route %s: %v", row.RouteKey, err))
+			plans[row.RouteKey] = &routePlan{rows: 1}
 			continue
+		}
+		src, err := a.pool.Addr(row.Source)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("source %s: %v", row.Source, err))
+			continue
+		}
+		dst, err := a.pool.Addr(row.Destination)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("destination %s: %v", row.Destination, err))
+			continue
+		}
+		spec, err := orchestrate.RouteSpec(r, src, dst, protocol)
+		if err != nil {
+			problems = append(problems, err.Error())
+			continue
+		}
+		plans[row.RouteKey] = &routePlan{route: r, spec: spec, src: src, rows: 1}
+	}
+	var nodes []string
+	for _, p := range plans {
+		if p.route != nil {
+			nodes = append(nodes, routeNodes(p.route)...)
+		}
+	}
+	slices.Sort(nodes)
+	for _, c := range a.checkNodes(ctx, slices.Compact(nodes)) {
+		if c.err != nil {
+			problems = append(problems, fmt.Sprintf("%s is down: %s", a.cfg.NameOf(c.name), shortError(c.err)))
+		}
+	}
+	if len(problems) > 0 {
+		slices.Sort(problems)
+		return nil, errorf("schedule cannot run:\n  %s", strings.Join(slices.Compact(problems), "\n  "))
+	}
+	return plans, nil
+}
+
+func mustAddr(a *app, node string) string {
+	addr, _ := a.pool.Addr(node)
+	return addr
+}
+
+// runScheduleRow runs one row and reports how it went. Its Grover job id is
+// fixed by the run and row, so a resumed run finds a job that was still
+// running when the CLI stopped instead of starting it again.
+func (a *app) runScheduleRow(ctx context.Context, p *routePlan, runID string, row scheduleRow, destDir string, base tuning.Tuning) scheduleResult {
+	res := scheduleResult{
+		Key: row.Key, JobID: row.JobID, ForecastID: row.ForecastID, Route: row.RouteKey,
+		Source: row.Source, Destination: row.Destination, Protocol: protoName(p.spec.Protocol),
+		AllocatedBytes: row.AllocatedBytes, FlowCount: row.FlowCount,
+		PlannedStart: row.Start.UTC(), PlannedEnd: row.ExpectedEnd.UTC(),
+		GroverJob: transfer.SafeName("gts-" + runID + "-" + row.Key),
+	}
+	for _, v := range p.spec.Via {
+		res.Relays = append(res.Relays, a.cfg.NameOf(v))
+	}
+	fail := func(err error) scheduleResult {
+		res.State, res.Error = stateName(pb.RuntimeState_RUNTIME_STATE_FAILED), err.Error()
+		if res.ActualStart.IsZero() {
+			res.ActualStart, res.ActualEnd = time.Now().UTC(), time.Now().UTC()
+		}
+		res.StartDelay = res.ActualStart.Sub(row.Start).Seconds()
+		return res
+	}
+	src, err := a.conn(ctx, p.src)
+	if err != nil {
+		return fail(err)
+	}
+	t := base
+	if row.FlowCount > 0 {
+		t.Parallelism = uint32(row.FlowCount)
+	}
+	job, err := src.Transfers.GetJob(ctx, &pb.GetJobRequest{JobId: res.GroverJob})
+	if err != nil { // not started yet (the usual case): start it
+		sess, err := orchestrate.Acquire(ctx, a.pool, p.spec)
+		if err != nil {
+			return fail(err)
+		}
+		res.SessionID = sess.SessionId
+		rel := path.Join("schedule", transfer.SafeName(row.RouteKey), transfer.SafeName(row.Key)+".bin")
+		job, err = src.Transfers.StartJob(ctx, &pb.StartJobRequest{
+			JobId: res.GroverJob, SessionId: sess.SessionId, Destination: destDir,
+			Sources: []string{transfer.SyntheticSource(row.AllocatedBytes, rel)}, Tuning: t.PB(),
+		})
+		if err != nil {
+			return fail(err)
+		}
+	}
+	res.SessionID = job.GetSessionId()
+	final, err := orchestrate.Watch(ctx, src, job.JobId, time.Second, pb.FileView_FILE_VIEW_NONE, nil)
+	if err != nil {
+		return fail(err)
+	}
+	res.State, res.Error = stateName(final.State), final.Error
+	res.BytesDone, res.ThroughputBps = final.BytesDone, final.AverageBps
+	res.ActualStart = time.Unix(0, final.StartedAtUnixNano).UTC()
+	res.ActualEnd = time.Unix(0, final.FinishedAtUnixNano).UTC()
+	res.StartDelay = res.ActualStart.Sub(row.Start).Seconds()
+	if destDir != transfer.Discard { // synthetic data is only there to be received
+		if dst, err := a.conn(ctx, p.spec.Destination); err == nil {
+			rel := path.Join("schedule", transfer.SafeName(row.RouteKey), transfer.SafeName(row.Key)+".bin")
+			_, _ = dst.Transfers.DeletePath(ctx, &pb.DeletePathRequest{Path: path.Join(destDir, rel)})
+		}
+	}
+	return res
+}
+
+// openScheduleRun creates the run directory and manifest, or opens an
+// existing run of the same schedule and returns the rows it has recorded.
+func openScheduleRun(dir string, want scheduleManifest) (scheduleManifest, map[string]bool, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return want, nil, err
+	}
+	path := filepath.Join(dir, "manifest.json")
+	var man scheduleManifest
+	if b, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(b, &man); err != nil {
+			return want, nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if man.SHA256 != want.SHA256 {
+			return want, nil, errorf("%s belongs to another schedule (%s); use a new --run-dir", dir, man.Schedule)
+		}
+		if man.Protocol != want.Protocol || man.Destination != want.Destination {
+			return want, nil, errorf("%s ran with protocol %s and destination %s; resume with the same settings", dir, man.Protocol, man.Destination)
+		}
+	} else {
+		man = want
+		man.RunID = time.Now().UTC().Format("20060102T150405")
+		b, _ := json.MarshalIndent(man, "", "  ")
+		if err := os.WriteFile(path, append(b, '\n'), 0o644); err != nil {
+			return want, nil, err
+		}
+	}
+	done := map[string]bool{}
+	results, err := readScheduleResults(dir)
+	if err != nil {
+		return man, nil, err
+	}
+	for _, r := range results {
+		done[r.Key] = true
+	}
+	return man, done, nil
+}
+
+func readScheduleResults(dir string) ([]scheduleResult, error) {
+	f, err := os.Open(filepath.Join(dir, "results.jsonl"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []scheduleResult
+	dec := json.NewDecoder(f)
+	for {
+		var r scheduleResult
+		if err := dec.Decode(&r); err == io.EOF {
+			return out, nil
+		} else if err != nil {
+			return out, fmt.Errorf("%s: %w (a line cut short by a crash? remove it and resume)", filepath.Join(dir, "results.jsonl"), err)
 		}
 		out = append(out, r)
 	}
-	return out, matched
+}
+
+func viaNames(a *app, via []string) string {
+	if len(via) == 0 {
+		return ""
+	}
+	names := make([]string, len(via))
+	for i, v := range via {
+		names[i] = a.cfg.NameOf(v)
+	}
+	return " via " + strings.Join(names, ", ")
+}
+
+func tuningLabel(t tuning.Tuning) string {
+	b, _ := json.Marshal(t)
+	return string(b)
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func parseScheduleRows(r io.Reader, label string) ([]scheduleRow, error) {
@@ -260,12 +464,13 @@ func parseScheduleRows(r io.Reader, label string) ([]scheduleRow, error) {
 	for i, name := range records[0] {
 		header[strings.ToLower(strings.TrimSpace(name))] = i
 	}
-	for _, col := range []string{"job_id", "route", "allocated_bytes"} {
+	for _, col := range []string{"job_id", "route", "source_node", "destination_node", "allocated_bytes", "start_time_utc"} {
 		if _, ok := header[col]; !ok {
 			return nil, fmt.Errorf("%s is missing required column %q", label, col)
 		}
 	}
 	var rows []scheduleRow
+	seen := map[string]int{}
 	for n, rec := range records[1:] {
 		raw := map[string]string{}
 		blank := true
@@ -283,27 +488,40 @@ func parseScheduleRows(r io.Reader, label string) ([]scheduleRow, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s line %d: %w", label, line, err)
 		}
+		if bytes == 0 {
+			continue // nothing to move in this row
+		}
 		flows, err := parseNonNegative(raw["flow_count"], "flow_count", true)
 		if err != nil {
 			return nil, fmt.Errorf("%s line %d: %w", label, line, err)
 		}
-		forecast, err := parseNonNegative(raw["forecast_id"], "forecast_id", true)
+		start, err := time.Parse(time.RFC3339Nano, raw["start_time_utc"])
 		if err != nil {
-			return nil, fmt.Errorf("%s line %d: %w", label, line, err)
+			return nil, fmt.Errorf("%s line %d: start_time_utc %q: %w", label, line, raw["start_time_utc"], err)
 		}
-		var slot time.Duration
-		if s := raw["slot_duration_seconds"]; s != "" {
-			v, err := strconv.ParseFloat(s, 64)
-			if err != nil || v < 0 {
-				return nil, fmt.Errorf("%s line %d: invalid slot_duration_seconds %q", label, line, s)
+		var end time.Time
+		if s := raw["expected_end_time_utc"]; s != "" {
+			if end, err = time.Parse(time.RFC3339Nano, s); err != nil {
+				return nil, fmt.Errorf("%s line %d: expected_end_time_utc %q: %w", label, line, s, err)
 			}
-			slot = time.Duration(v * float64(time.Second))
+		}
+		if raw["route"] == "" || raw["source_node"] == "" || raw["destination_node"] == "" {
+			return nil, fmt.Errorf("%s line %d: route, source_node and destination_node are required", label, line)
+		}
+		key := raw["job_id"]
+		if raw["forecast_id"] != "" {
+			key += "." + raw["forecast_id"]
+		}
+		if seen[key]++; seen[key] > 1 {
+			key = fmt.Sprintf("%s.%d", key, seen[key])
 		}
 		rows = append(rows, scheduleRow{
-			JobID: raw["job_id"], RouteKey: raw["route"], AllocatedBytes: uint64(bytes),
-			FlowCount: int(flows), ForecastIndex: int(forecast), SlotDuration: slot, Raw: raw,
+			Key: key, JobID: raw["job_id"], ForecastID: raw["forecast_id"], RouteKey: raw["route"],
+			Source: raw["source_node"], Destination: raw["destination_node"], AllocatedBytes: uint64(bytes),
+			FlowCount: int(flows), Start: start, ExpectedEnd: end, Raw: raw,
 		})
 	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Start.Before(rows[j].Start) })
 	return rows, nil
 }
 
@@ -340,3 +558,5 @@ func sleepUntil(ctx context.Context, t time.Time) error {
 		return nil
 	}
 }
+
+func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }

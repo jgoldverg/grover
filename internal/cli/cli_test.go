@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jgoldverg/grover/internal/client"
 	"github.com/jgoldverg/grover/internal/config"
@@ -57,28 +58,49 @@ func TestParseSize(t *testing.T) {
 }
 
 func TestParseScheduleRows(t *testing.T) {
-	csv := "route,allocated_bytes,job_id,forecast_id,slot_duration_seconds,flow_count,carbon\n" +
-		"tacc,1.5e3,a,1,60,4,10\n" +
-		",,,,,,\n" +
-		"tacc,100,b,3,60,,11\n" +
-		"uc,1,c,1,60,,12\n"
+	csv := "job_id,forecast_id,route,source_node,destination_node,allocated_bytes,flow_count,start_time_utc,expected_end_time_utc,carbon\n" +
+		"7,2,tacc_buff,tacc,buff,1.5e3,4,2027-01-01T00:10:00+00:00,2027-01-01T00:10:04+00:00,10\n" +
+		",,,,,,,,,\n" +
+		"7,1,tacc_buff,tacc,buff,100,,2027-01-01T00:05:00+00:00,,11\n" +
+		"8,1,slc_uc_buff,slc,buff,0,,2027-01-01T00:00:00+00:00,,12\n" + // nothing to move: skipped
+		"9,1,tacc_buff,tacc,buff,5,,2027-01-01T00:05:00+00:00,,13\n" +
+		"9,1,tacc_buff,tacc,buff,6,,2027-01-01T00:06:00+00:00,,14\n"
 	rows, err := parseScheduleRows(strings.NewReader(csv), "t")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 3 || rows[0].AllocatedBytes != 1500 || rows[0].FlowCount != 4 || rows[0].Raw["carbon"] != "10" {
+	if len(rows) != 4 {
 		t.Fatalf("rows: %+v", rows)
 	}
-	sel, matched := selectScheduleRows(rows, "tacc", 0, 0)
-	slots := scheduleSlots(sel)
-	if matched != 2 || len(slots) != 2 || slots[1].offset.Minutes() != 2 {
-		t.Fatalf("slots: %+v", slots)
+	// Sorted by start time; a job split across slots keeps one key per row.
+	if rows[0].Key != "7.1" || rows[1].Key != "9.1" || rows[2].Key != "9.1.2" || rows[3].Key != "7.2" {
+		t.Fatalf("keys %s %s %s %s", rows[0].Key, rows[1].Key, rows[2].Key, rows[3].Key)
 	}
-	if _, err := parseScheduleRows(strings.NewReader("route,job_id\nx,y\n"), "t"); err == nil {
-		t.Fatal("missing allocated_bytes should fail")
+	if rows[3].AllocatedBytes != 1500 || rows[3].FlowCount != 4 || rows[3].Raw["carbon"] != "10" || rows[3].ExpectedEnd.IsZero() {
+		t.Fatalf("row %+v", rows[3])
 	}
-	if _, err := parseScheduleRows(strings.NewReader("route,job_id,allocated_bytes,flow_count\nx,y,1,1.5\n"), "t"); err == nil {
-		t.Fatal("fractional flow_count should fail")
+	for _, bad := range []string{
+		"job_id,route,allocated_bytes\nx,y,1\n", // no start/source/destination
+		"job_id,route,source_node,destination_node,allocated_bytes,start_time_utc\nx,r,a,b,1,yesterday\n",
+		"job_id,route,source_node,destination_node,allocated_bytes,start_time_utc,flow_count\nx,r,a,b,1,2027-01-01T00:00:00Z,1.5\n",
+	} {
+		if _, err := parseScheduleRows(strings.NewReader(bad), "t"); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
+func TestPowerSeriesEnergy(t *testing.T) {
+	// Samples every second; sample i is the average since sample i-1.
+	p := &powerSeries{at: []int64{0, 1e9, 2e9, 3e9, 4e9}, watts: []float64{0, 10, 20, 30, 40}}
+	if got := p.energy(1e9, 3e9); got != 50 { // 20 W for 1 s + 30 W for 1 s
+		t.Fatalf("energy = %v, want 50", got)
+	}
+	if got := p.energy(15e8, 25e8); got != 25 { // half of 20 W + half of 30 W
+		t.Fatalf("partial energy = %v, want 25", got)
+	}
+	if !p.covers(0, 4e9) || p.covers(0, 5e9) {
+		t.Fatal("covers")
 	}
 }
 
@@ -105,6 +127,9 @@ func startNodesWith(t *testing.T, n int, monitor *energy.RAPLMonitor) *cliEnv {
 		cfg.DataBindHost, cfg.DataAdvertiseHost = "127.0.0.1", "127.0.0.1"
 		cfg.JobLogDir = t.TempDir()
 		cfg.RouteStoreFile = filepath.Join(t.TempDir(), "routes.json")
+		if monitor != nil {
+			cfg.EnergySampleMs = 50 // tests look at windows of a few hundred ms
+		}
 		srv, err := server.New(cfg, monitor)
 		if err != nil {
 			t.Fatal(err)
@@ -252,13 +277,83 @@ func TestCLIEndToEnd(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dstDir, "queued", "q.bin")); err != nil {
 		t.Fatal(err)
 	}
-	csv := filepath.Join(t.TempDir(), "s.csv")
-	if err := os.WriteFile(csv, []byte("job_id,route,allocated_bytes\n1,k,1000\n"), 0o644); err != nil {
+}
+
+// A GreenTransferScheduler schedule runs in real time over named routes,
+// resumes without repeating rows, and gets each node's energy per row.
+func TestScheduleRunAndResults(t *testing.T) {
+	root := t.TempDir()
+	pkg := filepath.Join(root, "intel-rapl:0")
+	_ = os.MkdirAll(pkg, 0o755)
+	for f, v := range map[string]string{"name": "package-0", "energy_uj": "1000", "max_energy_range_uj": "262143328850"} {
+		if err := os.WriteFile(filepath.Join(pkg, f), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	monitor, err := energy.NewRAPLMonitor(root)
+	if err != nil {
 		t.Fatal(err)
 	}
-	env.must("schedule", "run", csv, "--route-key", "k", "--route", "via-relay", "--destination", "src:"+dstDir+"/sched", "--keep-data")
-	if _, err := os.Stat(filepath.Join(dstDir, "sched", "schedule", "k", "job-1.bin")); err != nil {
+	env := startNodesWith(t, 3, monitor)
+	env.must("profile", "set", "src", "--server", env.nodes[0], "--insecure-control")
+	env.must("profile", "set", "relay", "--server", env.nodes[1], "--insecure-control")
+	env.must("profile", "set", "dst", "--server", env.nodes[2], "--insecure-control")
+	env.must("route", "put", "src_dst", "--between", "src,dst", "--dialer", "dst")
+	env.must("route", "put", "src_relay_dst", "--between", "src,dst", "--via", "relay", "--dialer", "dst")
+
+	at := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(time.RFC3339Nano) }
+	csv := filepath.Join(t.TempDir(), "plan.csv")
+	body := "job_id,forecast_id,route,source_node,destination_node,allocated_bytes,flow_count,start_time_utc,carbon_emissions\n" +
+		"1,0,src_dst,src,dst,200000,2," + at(1500*time.Millisecond) + ",0.5\n" +
+		"2,0,src_relay_dst,src,dst,300000,1," + at(1700*time.Millisecond) + ",0.7\n"
+	if err := os.WriteFile(csv, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	run := filepath.Join(t.TempDir(), "run")
+	if out := env.must("schedule", "run", csv, "--run-dir", run, "--dry-run"); !strings.Contains(out, "src_relay_dst") || !strings.Contains(out, "via relay") {
+		t.Fatalf("dry run:\n%s", out)
+	}
+	if _, err := os.Stat(run); !os.IsNotExist(err) {
+		t.Fatal("a dry run must not create the run directory")
+	}
+	out := env.must("schedule", "run", csv, "--run-dir", run)
+	if strings.Count(out, " done in ") != 2 {
+		t.Fatalf("run:\n%s", out)
+	}
+	// Running it again resumes: nothing left to do, nothing repeated.
+	if out := env.must("schedule", "run", csv, "--run-dir", run); !strings.Contains(out, "2 of 2 rows already recorded") || strings.Contains(out, " done in ") {
+		t.Fatalf("resume:\n%s", out)
+	}
+	results, err := readScheduleResults(run)
+	if err != nil || len(results) != 2 {
+		t.Fatalf("results.jsonl: %v %v", results, err)
+	}
+	if results[1].Relays[0] != "relay" || results[0].ActualStart.Before(results[0].PlannedStart.Add(-time.Second)) {
+		t.Fatalf("results %+v", results)
+	}
+
+	out = env.must("schedule", "results", run, "--baseline", "200ms", "--tail", "100ms")
+	if !strings.Contains(out, "power samples") {
+		t.Fatalf("results:\n%s", out)
+	}
+	table, err := os.ReadFile(filepath.Join(run, "results.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(table)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("results.csv:\n%s", table)
+	}
+	for _, col := range []string{"source_total_j", "relay_delta_j", "destination_baseline_w", "planned_carbon_emissions"} {
+		if !strings.Contains(lines[0], col) {
+			t.Fatalf("results.csv header lacks %s:\n%s", col, lines[0])
+		}
+	}
+	if !strings.Contains(lines[2], "relay") || !strings.Contains(lines[2], "0.7") {
+		t.Fatalf("relay row:\n%s", lines[2])
+	}
+	if _, err := os.Stat(filepath.Join(run, "power", "relay.csv")); err != nil {
+		t.Fatal("the relay's power samples should be saved too")
 	}
 }
 
