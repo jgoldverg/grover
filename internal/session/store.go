@@ -43,9 +43,9 @@ func (s *Store) Create(in *pb.RouteSession) (*pb.RouteSession, error) {
 		return nil, fmt.Errorf("%w: session_id is required", ErrInvalid)
 	}
 	switch sess.GetConnectFrom() {
-	case pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION:
+	case pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION, pb.ConnectionOrigin_CONNECTION_ORIGIN_RELAY:
 		if sess.GetSource().GetEndpointId() == "" {
-			return nil, fmt.Errorf("%w: connect_from=destination needs the source endpoint", ErrInvalid)
+			return nil, fmt.Errorf("%w: connect_from=%s needs the source endpoint", ErrInvalid, sess.GetConnectFrom())
 		}
 	default:
 		sess.ConnectFrom = pb.ConnectionOrigin_CONNECTION_ORIGIN_SOURCE

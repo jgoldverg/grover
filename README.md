@@ -38,7 +38,7 @@ kill $(cat .grover-local/*.pid)
 | Thing | What it is | Where it lives |
 |---|---|---|
 | **Profile** | A named node: control address + TLS settings. Profile names work as location prefixes (`uc:/data`). | `~/.grover/cli_config.toml` |
-| **Route** | A named two-way path between two nodes: the ends, relays (`--via`), and optionally the only end that can dial (`--dialer`). No direction, protocol, or file paths. | `routes.json` on every node it names; the CLI asks the nodes |
+| **Route** | A named two-way path between two nodes: the ends, relays (`--via`), and optionally the one node that must open the connections (`--dialer`: an end, or a relay). No direction, protocol, or file paths. | `routes.json` on every node it names; the CLI asks the nodes |
 | **Session** | What one direction and protocol of a route has open: endpoints, relay forwards, a token. Opened by the first transfer, reused afterwards, one job at a time. | memory of the sending node |
 | **Job** | One transfer: source paths → destination directory, with tuning. | the source node; the destination node reports its receive-side view under the same id |
 
@@ -47,6 +47,11 @@ Each transfer picks its direction (from the nodes it names) and its protocol.
 For a node that can only dial out (NAT, private networks), say so on the route:
 `--dialer edu`. Uploads and downloads then both work over TCP; UDP can be sent
 from the dialing node but not to it.
+
+A relay that can only dial out can be the dialer too: `--dialer <relay>`. The
+two ends then both listen, and the relay dials each and joins the connections
+(TCP only; `route list` shows `via <relay> (<relay> dials both ends)`). Both
+ends must be reachable from the relay.
 
 UDP between two nodes that are both behind NAT or stateful firewalls needs no
 route option: when no direct address works, `route prepare` opens the path with
@@ -71,7 +76,7 @@ grover node info uc     # host, CPU, memory, configured folders and their disks,
 ```sh
 grover energy watch                  # live chart of every node's power (RAPL), refreshed each second
 grover energy watch tacc uc slc      # some nodes; --window 5m for more history, --interval 500ms
-grover energy watch tacc --json      # one JSON line per sample instead, to log or plot elsewhere
+grover energy watch tacc -f json     # one JSON object per line per sample instead, to log or plot elsewhere
 ```
 
 Each node's chart shows total watts over the window (its min and max on the
@@ -83,7 +88,23 @@ same one. Host and CPU facts are read once when groverd starts; the rest when
 asked.
 
 Global flags: `--profile/-p`, `--server host:port`, `--insecure` (no TLS to any
-node), `--log-level debug`, `--json`.
+node), `--log-level debug`, `--format/-f`.
+
+### Output for scripts
+
+Every command prints a human layout by default: details top down in sections
+(general first, then each node on the path in order), lists as tables.
+`-f json` prints JSON instead (lists are arrays; streams such as `energy
+watch` print one object per line). Any other `-f` value is a Go template, run
+once per item, with the JSON's field names:
+
+```sh
+grover job list -f '{{.jobId}} {{.state}} {{.bytesDone}}'
+grover job list -f '{{if eq .state "RUNTIME_STATE_RUNNING"}}{{.jobId}}{{end}}' | xargs grover job cancel
+grover job get <id>... -f '{{.source.jobId}}{{range .energy}} {{.node}}={{.joules}}{{end}}'
+grover node status -f '{{.name}} {{.up}}'
+grover route list -f json | jq -r '.[].name'
+```
 
 ### One-off transfers
 
@@ -112,6 +133,7 @@ grover transfer --route direct --protocol udp -P 16 \
 grover route put uc-tacc          --between uc,tacc
 grover route put uc-tacc-via-dall --between uc,tacc --via dall
 grover route put uc-edu           --between uc,edu --dialer edu
+grover route put slc-buff-tacc    --between slc,tacc --via buff --dialer buff   # buff dials both
 
 grover transfer --route uc-tacc -P 8 uc:/data/run1 tacc:/scratch/in
 grover transfer --route uc-tacc -P 8 tacc:/scratch/out uc:/data/in       # same route, other way
@@ -130,13 +152,16 @@ grover route close uc-tacc
 ### Jobs
 
 ```sh
-grover job list --route uc-tacc          # or --node uc
-grover job watch <id> --route uc-tacc
-grover job get <id> --route uc-tacc      # metrics from both ends and what limits the transfer
+grover job list                          # every profile; or --route uc-tacc, --node uc
+grover job watch <id>...                 # follows each until it ends
+grover job get <id>...                   # every node on the path: metrics, energy, what limits it
 grover job get <id> --node tacc          # only the destination's receive-side view
-grover job get <id> --route uc-tacc --files
-grover job tune <id> --route uc-tacc -c 16 -P 8    # applies to files that start afterwards
-grover job abort <id> --route uc-tacc
+grover job get <id> --files
+grover job tune <id>... -c 16 -P 8       # applies at once, to files in flight too
+grover job cancel <id>...
+
+Job commands take any number of ids and find each job on every profile; `--node`
+or `--route` says where to look instead.
 ```
 
 ### Tuning
@@ -166,7 +191,9 @@ grover schedule run plan.csv --run-dir runs/agmilp-1             # real time; ru
 grover schedule results runs/agmilp-1                            # + each node's energy per row
 ```
 
-`schedule run` executes every row at its `start_time_utc`, one at a time: a
+`schedule run` starts every row at its `start_time_utc`, whatever else is
+running (rows the schedule puts at the same time run in parallel, each with its
+own session): a
 synthetic transfer of `allocated_bytes` with `flow_count` streams from
 `source_node` to `destination_node`, over the Grover route named by the row's
 `route` (create routes with those names, e.g. `tacc_buff`, `slc_uc_buff`). TCP
@@ -180,7 +207,8 @@ the same command resumes a stopped run without repeating rows.
 relays, destination) and writes `results.csv`: per role `total_j` (over the job
 and `--tail`), `baseline_w` (average power over `--baseline` before it) and
 `delta_j` (total minus baseline: the energy above idle), next to the schedule's
-own columns (prefixed `planned_`). Raw samples go to `power/<node>.csv`.
+own columns (prefixed `planned_`). Rows that ran at the same time share their
+nodes' energy; `overlapping_rows` names them. Raw samples go to `power/<node>.csv`.
 Energy nodes sample every 100 ms when deployed with `scripts/deploy.py`.
 
 Queued one-off transfers: `grover schedule add <route> <src>... <dst> --in 30m`,
@@ -336,7 +364,8 @@ Read them remotely with `grover job history list|get|snapshots|energy --node <n>
   source, UDP window, or network. Sender and receiver times are summed over
   streams, so compare them with each other, not with the clock. Kernel numbers
   (TCP statistics, UDP socket drops) need Linux; elsewhere they read zero. With
-  `--json` the result is a list with one job per node.
+  `-f json` each job is an object with its `source` and `destination` views and
+  each node's `energy`.
 - `grover route status r` shows each relay hop's byte counters, connections, and errors.
 - Errors from the destination (bad path, disk full) are reported back on the data
   connection and show up in the job's error text as `destination error: ...`.

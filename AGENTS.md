@@ -24,6 +24,8 @@ internal/
   tuning/       the one Tuning type: defaults, merge, validate, pb conversion
   config/       groverd and CLI config (TOML), node resolution
   dataport/     data port allocation
+  stun/         minimal STUN client (public address of a UDP socket)
+  nodeinfo/     host facts for node status/info (gopsutil, read once at start)
   metrics/      atomic transfer counters
   energy/       Intel RAPL reader
   logging/      slog setup
@@ -92,6 +94,10 @@ loopback; the script prints the CLI commands to use.
 - UDP tuning: pacing/startup window, receive-queue backpressure, and less loss
   with jumbo datagrams and large windows.
 - UDP with connect-from destination.
+- Receiver-side streams for `--dialer` routes are capped by the connections the destination dials (16).
+- NAT traversal (`transfer/punch.go`) across relays, and a relay both ends dial
+  out to for symmetric NAT. (The reverse, a relay that dials both ends, exists
+  for TCP: `--dialer <relay>`.)
 - Experiment summary export (CSV/JSON from `HistoryControl`), done CLI-side.
 - Persisting sessions across groverd restarts, if it ever matters.
 

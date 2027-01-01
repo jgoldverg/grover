@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -247,7 +248,9 @@ func (m *Manager) attachSession(ctx context.Context, j *job, sid string) error {
 
 func (m *Manager) targetFor(s *pb.RouteSession) (*target, error) {
 	t := &target{protocol: s.GetProtocol(), mtuOf: m.opts.Ports.MTU}
-	if s.GetConnectFrom() == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION {
+	// The far side dials us (the destination, or a relay that dials both
+	// ways): send on the connections it opened.
+	if o := s.GetConnectFrom(); o == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION || o == pb.ConnectionOrigin_CONNECTION_ORIGIN_RELAY {
 		pool, err := m.endpoints.reversePool(s.GetSource().GetEndpointId())
 		if err != nil {
 			return nil, err
@@ -290,10 +293,12 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		f := j.files[j.next]
 		j.next++
 		j.active++
+		j.inflight = append(j.inflight, f)
 		f.state = pb.RuntimeState_RUNTIME_STATE_RUNNING
 		task := &FileTask{
 			JobID: j.id, RouteID: j.routeID, Plan: f.plan, Destination: j.destination,
 			Target: j.target, Tuning: j.tuning, Counters: j.counters, tcp: &j.tcp, Progress: fileProgress{j, f},
+			live: func() (tuning.Tuning, int, <-chan struct{}) { return j.live(f) },
 		}
 		j.mu.Unlock()
 
@@ -303,6 +308,11 @@ func (m *Manager) run(ctx context.Context, j *job) {
 			err := m.opts.Executor.TransferFile(ctx, task)
 			j.mu.Lock()
 			j.active--
+			j.inflight = slices.DeleteFunc(j.inflight, func(g *fileRun) bool { return g == f })
+			f.paused = false
+			if j.rebalance() { // a paused file takes the freed slot
+				j.retune()
+			}
 			switch {
 			case err == nil:
 				f.state = pb.RuntimeState_RUNTIME_STATE_DONE
@@ -419,8 +429,12 @@ func (m *Manager) AbortJob(id string) (*pb.Job, error) {
 	return j.snapshot(pb.FileView_FILE_VIEW_NONE), nil
 }
 
-// TuneJob changes tuning for files that start after the call. Concurrency
-// changes apply immediately to scheduling.
+// TuneJob changes a running job's tuning. Concurrency, parallelism and piece
+// size apply at once to files in flight (tcp_send.go, udp_send.go): more
+// parallelism adds streams, less stops streams after their piece (TCP) or
+// from their next packet, once drained (UDP); less concurrency pauses the
+// newest files the same way, and they resume, where they stopped, before any
+// new file starts. Other knobs apply to files that start after the call.
 func (m *Manager) TuneJob(id string, t tuning.Tuning) (*pb.Job, error) {
 	if err := t.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
@@ -444,6 +458,8 @@ func (m *Manager) TuneJob(id string, t tuning.Tuning) (*pb.Job, error) {
 	}
 	j.mu.Lock()
 	j.tuning = j.tuning.Merge(t)
+	j.rebalance()
+	j.retune()
 	j.cond.Broadcast()
 	j.mu.Unlock()
 	slog.Info("job tuned", "job_id", id, "concurrency", t.Concurrency, "parallelism", t.Parallelism)

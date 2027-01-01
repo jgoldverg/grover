@@ -32,6 +32,11 @@ row and per node (source, relays, destination):
   baseline_w  the node's average power over --baseline before the job started
   delta_j     total_j minus baseline_w over the same time: the energy above idle
 
+Rows the schedule ran at the same time share their nodes' energy: each row's
+figures for a node cover everything that node did during the row's window.
+overlapping_rows lists the rows whose windows overlap a row's, so a validation
+can split the energy (e.g. by bytes) where that matters.
+
 Writes <run-dir>/results.csv (one row per schedule row, the schedule's own
 columns kept) and <run-dir>/power/<node>.csv (every power sample over the run,
 to recompute anything). Nodes without energy monitoring get empty energy
@@ -139,7 +144,7 @@ func writeScheduleResults(ctx context.Context, a *app, out io.Writer, dir string
 	for _, role := range []string{"source", "relay", "destination"} {
 		head = append(head, role+"_total_j", role+"_baseline_w", role+"_delta_j")
 	}
-	head = append(head, "energy_window_tail_s", "baseline_window_s")
+	head = append(head, "overlapping_rows", "energy_window_tail_s", "baseline_window_s")
 	extra := raw.extraColumns(head)
 	head = append(head, extra...)
 	if err := w.Write(head); err != nil {
@@ -174,7 +179,7 @@ func writeScheduleResults(ctx context.Context, a *app, out io.Writer, dir string
 		rec = append(rec, nodeEnergy([]string{r.Source})...)
 		rec = append(rec, nodeEnergy(r.Relays)...)
 		rec = append(rec, nodeEnergy([]string{r.Destination})...)
-		rec = append(rec, fmt.Sprintf("%.3f", tail.Seconds()), fmt.Sprintf("%.3f", baseline.Seconds()))
+		rec = append(rec, strings.Join(overlapping(results, r, tail), ";"), fmt.Sprintf("%.3f", tail.Seconds()), fmt.Sprintf("%.3f", baseline.Seconds()))
 		rec = append(rec, raw.values(r.Key, extra)...)
 		if err := w.Write(rec); err != nil {
 			return err
@@ -186,6 +191,24 @@ func writeScheduleResults(ctx context.Context, a *app, out io.Writer, dir string
 	}
 	fmt.Fprintf(out, "wrote %s (%d rows)\n", filepath.Join(dir, "results.csv"), len(results))
 	return nil
+}
+
+// overlapping lists the other rows whose energy windows (start to end plus
+// tail) overlap r's.
+func overlapping(results []scheduleResult, r scheduleResult, tail time.Duration) []string {
+	if r.ActualStart.IsZero() {
+		return nil
+	}
+	var out []string
+	for _, o := range results {
+		if o.Key == r.Key || o.ActualStart.IsZero() {
+			continue
+		}
+		if o.ActualStart.Before(r.ActualEnd.Add(tail)) && r.ActualStart.Before(o.ActualEnd.Add(tail)) {
+			out = append(out, o.Key)
+		}
+	}
+	return out
 }
 
 func stamp(t time.Time) string {

@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -50,12 +51,12 @@ func scheduleRun(a *app) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "run <schedule.csv>",
 		Short: "Run a GreenTransferScheduler schedule in real time",
-		Long: `Runs every row of a GreenTransferScheduler schedule CSV at its start_time_utc,
-one at a time: a synthetic transfer of allocated_bytes with flow_count streams,
-from source_node to destination_node over the Grover route named by the row's
-route (e.g. tacc_buff, slc_uc_buff). A row that cannot start on time (the
-previous one overran, or the run started late) starts as soon as it can, and
-its delay is recorded.
+		Long: `Starts every row of a GreenTransferScheduler schedule CSV at its start_time_utc,
+whatever else is running: rows the schedule puts at the same time run at the
+same time. Each row is a synthetic transfer of allocated_bytes with flow_count
+streams, from source_node to destination_node over the Grover route named by
+the row's route (e.g. tacc_buff, slc_uc_buff). A row that starts late (the run
+began late, or preparing its session took time) has its delay recorded.
 
 Everything about the run is kept in --run-dir: manifest.json (the schedule,
 its checksum, settings) and results.jsonl (one line per finished row: planned
@@ -198,18 +199,22 @@ func runSchedule(cmd *cobra.Command, a *app, o *scheduleRunOpts, csvPath string)
 	}
 	defer results.Close()
 
-	failed := 0
-	for _, row := range rows {
-		if done[row.Key] {
-			continue
-		}
-		if err := sleepUntil(ctx, row.Start); err != nil {
-			return err
-		}
-		res := a.runScheduleRow(ctx, plans[row.RouteKey], man.RunID, row, o.destDir, base)
+	// Each row starts at its own time, in its own goroutine: overlap is the
+	// schedule's decision. Results are recorded as rows finish.
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		failed  int
+		stopped bool
+	)
+	launch, stop := context.WithCancel(ctx)
+	defer stop()
+	record := func(row scheduleRow, res scheduleResult) {
+		mu.Lock()
+		defer mu.Unlock()
 		line, _ := json.Marshal(res)
 		if _, err := results.Write(append(line, '\n')); err != nil {
-			return fmt.Errorf("record row %s: %w", row.Key, err)
+			fmt.Fprintf(out, "  row %s: could not record: %v\n", row.Key, err)
 		}
 		status := fmt.Sprintf("%s in %s (%s)", res.State, res.ActualEnd.Sub(res.ActualStart).Round(time.Millisecond), formatRate(res.ThroughputBps))
 		if res.StartDelay > 1 {
@@ -219,13 +224,31 @@ func runSchedule(cmd *cobra.Command, a *app, o *scheduleRunOpts, csvPath string)
 		if res.State != stateName(pb.RuntimeState_RUNTIME_STATE_DONE) {
 			failed++
 			fmt.Fprintf(out, "  row %s failed: %s\n", row.Key, res.Error)
-			if o.stopOnError {
-				return errorf("row %s failed: %s", row.Key, res.Error)
+			if o.stopOnError && !stopped {
+				stopped = true
+				stop() // no further rows start; running ones finish
 			}
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+	}
+	for _, row := range rows {
+		if done[row.Key] {
+			continue
 		}
+		if err := sleepUntil(launch, row.Start); err != nil {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			record(row, a.runScheduleRow(ctx, plans[row.RouteKey], man.RunID, row, o.destDir, base))
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if stopped {
+		return errorf("stopped after a failed row (--stop-on-error); see %s", filepath.Join(o.runDir, "results.jsonl"))
 	}
 	if failed > 0 {
 		return errorf("%d rows failed; see %s", failed, filepath.Join(o.runDir, "results.jsonl"))
@@ -241,6 +264,10 @@ type routePlan struct {
 	spec  orchestrate.Spec
 	src   string // source control address
 	rows  int
+	// start serializes taking a session and starting a job on it, so rows
+	// starting together on this route do not both take one idle session; the
+	// second then finds it busy and Acquire opens another.
+	start sync.Mutex
 }
 
 func (a *app) planSchedule(ctx context.Context, rows []scheduleRow, protocol pb.DataProtocol) (map[string]*routePlan, error) {
@@ -333,8 +360,10 @@ func (a *app) runScheduleRow(ctx context.Context, p *routePlan, runID string, ro
 	}
 	job, err := src.Transfers.GetJob(ctx, &pb.GetJobRequest{JobId: res.GroverJob})
 	if err != nil { // not started yet (the usual case): start it
+		p.start.Lock()
 		sess, err := orchestrate.Acquire(ctx, a.pool, p.spec)
 		if err != nil {
+			p.start.Unlock()
 			return fail(err)
 		}
 		res.SessionID = sess.SessionId
@@ -343,6 +372,7 @@ func (a *app) runScheduleRow(ctx context.Context, p *routePlan, runID string, ro
 			JobId: res.GroverJob, SessionId: sess.SessionId, Destination: destDir,
 			Sources: []string{transfer.SyntheticSource(row.AllocatedBytes, rel)}, Tuning: t.PB(),
 		})
+		p.start.Unlock()
 		if err != nil {
 			return fail(err)
 		}

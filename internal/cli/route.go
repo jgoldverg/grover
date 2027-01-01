@@ -92,11 +92,10 @@ func routePut(a *app) *cobra.Command {
 				}
 				return errorf("route %s not saved on %s; every node it names must be up", r.Name, strings.Join(failed, ", "))
 			}
-			if a.jsonOut {
-				return printProto(cmd.OutOrStdout(), saved)
-			}
-			a.printRoutes(cmd.OutOrStdout(), []*pb.Route{saved})
-			return nil
+			return a.emit(cmd.OutOrStdout(), saved, func() error {
+				a.printRoutes(cmd.OutOrStdout(), []*pb.Route{saved})
+				return nil
+			})
 		},
 	}
 	cmd.Flags().StringSliceVar(&between, "between", nil, "the two ends, e.g. uc,tacc")
@@ -113,11 +112,10 @@ func routeList(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if a.jsonOut {
-				return printProto(cmd.OutOrStdout(), &pb.RouteList{Routes: list})
-			}
-			a.printRoutesOpen(cmd.OutOrStdout(), list, a.openSessions(cmd.Context(), list))
-			return nil
+			return a.emit(cmd.OutOrStdout(), list, func() error {
+				a.printRoutesOpen(cmd.OutOrStdout(), list, a.openSessions(cmd.Context(), list))
+				return nil
+			})
 		},
 	}
 }
@@ -202,11 +200,10 @@ func routePrepare(a *app) *cobra.Command {
 					sessions = append(sessions, s)
 				}
 			}
-			if a.jsonOut {
-				return printProto(cmd.OutOrStdout(), &pb.SessionList{Sessions: sessions})
-			}
-			a.printSessions(cmd.OutOrStdout(), sessions)
-			return nil
+			return a.emit(cmd.OutOrStdout(), sessions, func() error {
+				a.printSessions(cmd.OutOrStdout(), sessions)
+				return nil
+			})
 		},
 	}
 	cmd.Flags().StringVar(&from, "from", "", "only the direction sending from this node")
@@ -274,7 +271,7 @@ func routeStatus(a *app) *cobra.Command {
 			for i, r := range list {
 				sessions, ends := a.routeHealth(ctx, r)
 				all = append(all, sessions...)
-				if a.jsonOut {
+				if a.machine() {
 					continue
 				}
 				if i > 0 {
@@ -286,8 +283,8 @@ func routeStatus(a *app) *cobra.Command {
 					a.printDetail(ctx, w, sessions)
 				}
 			}
-			if a.jsonOut {
-				return printProto(w, &pb.SessionList{Sessions: all})
+			if a.machine() {
+				return a.emit(w, all, nil)
 			}
 			return nil
 		},
@@ -622,14 +619,14 @@ func (a *app) printSessions(w io.Writer, sessions []*pb.RouteSession) {
 		fmt.Fprintln(w, "  nothing open (the first transfer opens it)")
 		return
 	}
+	// Node names only; data addresses are in the detail (route status <route>).
 	t := table(w)
 	for _, s := range sessions {
-		job := ""
+		cols := []string{a.direction(s), protoName(s.Protocol), stateName(s.State), a.pathKind(s)}
 		if s.ActiveJobId != "" {
-			job = "job " + s.ActiveJobId
+			cols = append(cols, "job "+s.ActiveJobId)
 		}
-		fmt.Fprintf(t, "  %s\t%s\t%s\t%s\t%s\t%s\n", a.direction(s), protoName(s.Protocol), stateName(s.State),
-			a.pathKind(s), dataPath(s), job)
+		fmt.Fprintln(t, "  "+strings.Join(cols, "\t"))
 		if s.GetError() != "" {
 			fmt.Fprintf(t, "  \t\t\t%s\n", s.GetError())
 		}
@@ -640,6 +637,14 @@ func (a *app) printSessions(w io.Writer, sessions []*pb.RouteSession) {
 // pathKind is how the session reaches the other end.
 func (a *app) pathKind(s *pb.RouteSession) string {
 	switch {
+	case s.GetConnectFrom() == pb.ConnectionOrigin_CONNECTION_ORIGIN_RELAY:
+		dialer := ""
+		for _, hop := range s.GetHops() {
+			if hop.GetMethod() == "dials-both" {
+				dialer = a.cfg.NameOf(hop.GetControl())
+			}
+		}
+		return relayPath(s, a.cfg.NameOf) + " (" + dialer + " dials both ends)"
 	case s.GetConnectFrom() == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION && len(s.GetHops()) > 0:
 		return relayPath(s, a.cfg.NameOf) + " (receiver dials)"
 	case s.GetConnectFrom() == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION:
@@ -675,30 +680,17 @@ func relayPath(s *pb.RouteSession, name func(string) string) string {
 
 // dataPath is the addresses data crosses: where the source sends, then each
 // relay's onward address. A destination-origin session shows where the
-// receiver dials.
-func dataPath(s *pb.RouteSession) string {
-	if s.ConnectFrom == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION {
-		return "receiver dials " + endpointLabel(s.GetDestination().GetData())
-	}
-	path := []string{endpointLabel(s.GetData())}
-	for _, hop := range s.GetHops() {
-		if hop.GetMethod() == "check-in" { // no address to dial: the receiver checked in
-			path = append(path, "destination (checked in)")
-			continue
-		}
-		path = append(path, endpointLabel(hop.Egress))
-	}
-	return "via " + strings.Join(path, " -> ")
-}
-
 // printDetail shows the data addresses, relay counters, and running job of
 // each session.
 func (a *app) printDetail(ctx context.Context, w io.Writer, sessions []*pb.RouteSession) {
 	for _, s := range sessions {
 		fmt.Fprintf(w, "\n%s %s (%s)\n", a.direction(s), protoName(s.Protocol), s.SessionId)
-		if s.ConnectFrom == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION {
+		switch s.ConnectFrom {
+		case pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION:
 			fmt.Fprintf(w, "  receiver dials %s\n", endpointLabel(s.GetDestination().GetData()))
-		} else {
+		case pb.ConnectionOrigin_CONNECTION_ORIGIN_RELAY:
+			fmt.Fprintln(w, "  both ends listen; a relay dials each")
+		default:
 			fmt.Fprintf(w, "  sends to %s\n", endpointLabel(s.GetData()))
 		}
 		for _, hop := range s.GetHops() {
@@ -712,7 +704,11 @@ func (a *app) printDetail(ctx context.Context, w io.Writer, sessions []*pb.Route
 					line = err.Error()
 				}
 			}
-			fmt.Fprintf(w, "  %s forwards %s -> %s: %s\n", a.cfg.NameOf(hop.Control), endpointLabel(hop.Ingress), endpointLabel(hop.Egress), line)
+			verb := "forwards"
+			if hop.GetMethod() == "dials-both" {
+				verb = "dials both"
+			}
+			fmt.Fprintf(w, "  %s %s %s -> %s: %s\n", a.cfg.NameOf(hop.Control), verb, endpointLabel(hop.Ingress), endpointLabel(hop.Egress), line)
 		}
 		if id := s.GetActiveJobId(); id != "" {
 			if src, err := a.conn(ctx, s.SourceControl); err == nil {

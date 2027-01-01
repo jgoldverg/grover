@@ -18,6 +18,9 @@ import (
 const (
 	MinChunkSize = 4 << 10
 	MaxChunkSize = 1 << 30
+	// A piece is what a stream takes from a file at a time.
+	MinPieceSize = 64 << 10
+	MaxPieceSize = 1 << 30
 	// UDP payload limits for one datagram.
 	MinUDPMTU = 512
 	MaxUDPMTU = udpwire.MaxDatagram
@@ -38,9 +41,15 @@ const (
 // Tuning holds every per-job knob. TOML tags make it usable directly in the
 // groverd config file under a [tuning] table.
 type Tuning struct {
-	Concurrency        uint32 `toml:"concurrency" json:"concurrency,omitempty"`
-	Parallelism        uint32 `toml:"parallelism" json:"parallelism,omitempty"`
-	ChunkSizeBytes     uint64 `toml:"chunk_size_bytes" json:"chunk_size_bytes,omitempty"`
+	Concurrency uint32 `toml:"concurrency" json:"concurrency,omitempty"`
+	Parallelism uint32 `toml:"parallelism" json:"parallelism,omitempty"`
+	// ChunkSizeBytes is the buffer each read and write uses.
+	ChunkSizeBytes uint64 `toml:"chunk_size_bytes" json:"chunk_size_bytes,omitempty"`
+	// PieceSizeBytes is how much of a file a stream takes at a time: it
+	// sends that piece, then takes the next. 0 is automatic: a quarter of
+	// each stream's share of what is left, within bounds per protocol.
+	// Changing it on a running job applies to the next piece any stream takes.
+	PieceSizeBytes     uint64 `toml:"piece_size_bytes" json:"piece_size_bytes,omitempty"`
 	UDPMTU             uint32 `toml:"udp_mtu" json:"udp_mtu,omitempty"`
 	UDPWindowPackets   uint32 `toml:"udp_window_packets" json:"udp_window_packets,omitempty"`
 	UDPBatchPackets    uint32 `toml:"udp_batch_packets" json:"udp_batch_packets,omitempty"`
@@ -95,6 +104,7 @@ func (base Tuning) Merge(override Tuning) Tuning {
 	set32(&out.Concurrency, override.Concurrency)
 	set32(&out.Parallelism, override.Parallelism)
 	set64(&out.ChunkSizeBytes, override.ChunkSizeBytes)
+	set64(&out.PieceSizeBytes, override.PieceSizeBytes)
 	set32(&out.UDPMTU, override.UDPMTU)
 	set32(&out.UDPWindowPackets, override.UDPWindowPackets)
 	set32(&out.UDPBatchPackets, override.UDPBatchPackets)
@@ -118,6 +128,9 @@ func (t Tuning) Validate() error {
 	var errs []error
 	if t.ChunkSizeBytes != 0 && (t.ChunkSizeBytes < MinChunkSize || t.ChunkSizeBytes > MaxChunkSize) {
 		errs = append(errs, fmt.Errorf("chunk size must be between %d and %d bytes, got %d", MinChunkSize, MaxChunkSize, t.ChunkSizeBytes))
+	}
+	if t.PieceSizeBytes != 0 && (t.PieceSizeBytes < MinPieceSize || t.PieceSizeBytes > MaxPieceSize) {
+		errs = append(errs, fmt.Errorf("piece size must be between %d and %d bytes, got %d", MinPieceSize, MaxPieceSize, t.PieceSizeBytes))
 	}
 	if t.UDPMTU != 0 && (t.UDPMTU < MinUDPMTU || t.UDPMTU > MaxUDPMTU) {
 		errs = append(errs, fmt.Errorf("udp mtu must be between %d and %d, got %d", MinUDPMTU, MaxUDPMTU, t.UDPMTU))
@@ -162,6 +175,7 @@ func FromPB(p *pb.Tuning) Tuning {
 		Concurrency:        p.GetConcurrency(),
 		Parallelism:        p.GetParallelism(),
 		ChunkSizeBytes:     p.GetChunkSizeBytes(),
+		PieceSizeBytes:     p.GetPieceSizeBytes(),
 		UDPMTU:             p.GetUdpMtu(),
 		UDPWindowPackets:   p.GetUdpWindowPackets(),
 		UDPBatchPackets:    p.GetUdpBatchPackets(),
@@ -181,6 +195,7 @@ func (t Tuning) PB() *pb.Tuning {
 		Concurrency:         t.Concurrency,
 		Parallelism:         t.Parallelism,
 		ChunkSizeBytes:      t.ChunkSizeBytes,
+		PieceSizeBytes:      t.PieceSizeBytes,
 		UdpMtu:              t.UDPMTU,
 		UdpWindowPackets:    t.UDPWindowPackets,
 		UdpBatchPackets:     t.UDPBatchPackets,

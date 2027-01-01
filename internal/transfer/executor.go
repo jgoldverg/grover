@@ -26,6 +26,25 @@ type FileTask struct {
 	Counters    *metrics.Counters
 	tcp         *tcpTracker
 	Progress    Progress
+	// live reports the job's current tuning, how many streams this file
+	// should have now (0 while it is paused), and a channel closed at the
+	// job's next tuning change. Nil means Tuning, fixed.
+	live func() (tuning.Tuning, int, <-chan struct{})
+}
+
+// current is the job's tuning now, the file's stream count, and a channel
+// that is closed when either may have changed.
+func (t *FileTask) current() (tuning.Tuning, int, <-chan struct{}) {
+	if t.live != nil {
+		return t.live()
+	}
+	return t.Tuning, int(max(t.Tuning.Parallelism, 1)), nil
+}
+
+// parallelism is how many streams the file should have now.
+func (t *FileTask) parallelism() (int, <-chan struct{}) {
+	_, n, ch := t.current()
+	return n, ch
 }
 
 // Progress receives per-stream progress for one file.

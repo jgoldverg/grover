@@ -8,17 +8,19 @@ import (
 
 // tuningFlags is the shared set of tuning flags for transfer, job tune, and schedule.
 type tuningFlags struct {
-	concurrency, parallelism       uint32
-	chunk, socketRead, socketWrite string
-	mtu, window, batch, gso        uint32
-	ackPackets, ackMs              uint32
-	flow, zerocopy                 string
+	concurrency, parallelism uint32
+	chunk, piece             string
+	socketRead, socketWrite  string
+	mtu, window, batch, gso  uint32
+	ackPackets, ackMs        uint32
+	flow, zerocopy           string
 }
 
 func (f *tuningFlags) register(fs *pflag.FlagSet) {
 	fs.Uint32VarP(&f.concurrency, "concurrency", "c", 0, "files in flight (0 = node default)")
 	fs.Uint32VarP(&f.parallelism, "parallelism", "P", 0, "streams per file (0 = node default)")
 	fs.StringVar(&f.chunk, "chunk-size", "", "read/write buffer size, e.g. 1MiB")
+	fs.StringVar(&f.piece, "piece-size", "", "how much of a file a stream takes at a time, e.g. 16MiB (default automatic: a quarter of each stream's share of what is left)")
 	fs.Uint32Var(&f.mtu, "udp-mtu", 0, "UDP datagram size in bytes (default: the sending interface's MTU minus 28)")
 	fs.Uint32Var(&f.window, "udp-window", 0, "UDP max in-flight packets per stream")
 	fs.Uint32Var(&f.batch, "udp-batch", 0, "UDP packets per sendmmsg/recvmmsg")
@@ -42,7 +44,7 @@ func (f *tuningFlags) tuning() (tuning.Tuning, error) {
 	for _, s := range []struct {
 		raw string
 		dst *uint64
-	}{{f.chunk, &t.ChunkSizeBytes}, {f.socketRead, &t.UDPSocketRead}, {f.socketWrite, &t.UDPSocketWrite}} {
+	}{{f.chunk, &t.ChunkSizeBytes}, {f.piece, &t.PieceSizeBytes}, {f.socketRead, &t.UDPSocketRead}, {f.socketWrite, &t.UDPSocketWrite}} {
 		if *s.dst, err = parseSize(s.raw); err != nil {
 			return t, err
 		}

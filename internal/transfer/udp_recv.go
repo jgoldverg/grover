@@ -25,6 +25,11 @@ const (
 	udpStreamQueue    = 8192 // packets buffered per stream before drops
 	udpReaders        = 8    // sockets (and reader goroutines) per data port, on Linux
 	udpFinishedRetain = 5 * time.Minute
+	// udpMaxFileStreams caps the stream ids one file may use, counting
+	// retired ones, so packets with a guessed session key cannot make the
+	// receiver start goroutines without end. A sender never reuses an id
+	// within a file.
+	udpMaxFileStreams = 1024
 )
 
 // udpEndpoint is a destination UDP socket. One goroutine reads the socket and
@@ -45,12 +50,71 @@ type udpEndpoint struct {
 	stun     stun.Pending // replies to STUN requests sent from this port
 }
 
-// udpSession is one file's streams. The map is fixed at START, so the reader
-// and the stream goroutines use it without a lock.
+// udpSession is one file's streams. The streams map is copied on every
+// change (a stream joining or retiring, rare) and read without a lock on
+// every packet. A nil queue marks a retired stream, whose packets are dropped.
 type udpSession struct {
-	streams map[uint32]chan udpPacket
-	dropped atomic.Uint64
-	ready   atomic.Bool // the file is open and mapped; READY may be sent
+	streams  atomic.Pointer[map[uint32]chan udpPacket]
+	dropped  atomic.Uint64
+	ready    atomic.Bool  // the file is open and mapped; READY may be sent
+	activity atomic.Int64 // unix nanoseconds of the last data or START
+
+	mu        sync.Mutex
+	added     chan udpdataplane.AddedStream // nil until receiving starts
+	transport func(id uint32, ch chan udpPacket) udpdataplane.Transport
+}
+
+func newUDPSession(ids []uint32) *udpSession {
+	s := &udpSession{}
+	m := make(map[uint32]chan udpPacket, len(ids))
+	for _, id := range ids {
+		m[id] = make(chan udpPacket, udpStreamQueue)
+	}
+	s.streams.Store(&m)
+	s.activity.Store(time.Now().UnixNano())
+	return s
+}
+
+// queue is the stream's queue; ok is false for an id never seen.
+func (s *udpSession) queue(id uint32) (ch chan udpPacket, ok bool) {
+	ch, ok = (*s.streams.Load())[id]
+	return ch, ok
+}
+
+// join creates a stream the sender opened mid-file, on its first packet. It
+// returns nil (drop the packet) before receiving starts or past the cap.
+func (s *udpSession) join(id uint32) chan udpPacket {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := *s.streams.Load()
+	if ch, ok := old[id]; ok {
+		return ch // joined meanwhile, or retired (nil)
+	}
+	if s.added == nil || id == 0 || len(old) >= udpMaxFileStreams {
+		return nil
+	}
+	ch := make(chan udpPacket, udpStreamQueue)
+	s.set(old, id, ch)
+	s.added <- udpdataplane.AddedStream{ID: id, Transport: s.transport(id, ch)} // buffered for every id
+	return ch
+}
+
+// retire drops the queue of a stream that went quiet, keeping its id so its
+// stragglers are dropped instead of starting it again.
+func (s *udpSession) retire(id uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.set(*s.streams.Load(), id, nil)
+}
+
+// set publishes a copy of old with id -> ch. The caller holds s.mu.
+func (s *udpSession) set(old map[uint32]chan udpPacket, id uint32, ch chan udpPacket) {
+	m := make(map[uint32]chan udpPacket, len(old)+1)
+	for k, v := range old {
+		m[k] = v
+	}
+	m[id] = ch
+	s.streams.Store(&m)
 }
 
 type udpFinished struct {
@@ -145,7 +209,10 @@ func (e *udpEndpoint) dispatch(buf *[]byte, n int, addr *net.UDPAddr) bool {
 		if s == nil {
 			return e.unknown(p)
 		}
-		ch := s.streams[stream]
+		ch, known := s.queue(stream)
+		if !known {
+			ch = s.join(stream)
+		}
 		if ch == nil {
 			return e.unknown(p)
 		}
@@ -190,6 +257,8 @@ func (e *udpEndpoint) handleStart(s wire.UDPStartPacket, addr *net.UDPAddr) {
 	e.mu.Lock()
 	if sess, active := e.sessions[s.SessionKey]; active {
 		e.mu.Unlock()
+		// A paused file's sender repeats START to keep it alive.
+		sess.activity.Store(time.Now().UnixNano())
 		// Still preparing: no answer, and the sender's next START gets one.
 		if sess.ready.Load() {
 			e.reply(wire.UDPReady, s.SessionKey, "", addr)
@@ -210,10 +279,7 @@ func (e *udpEndpoint) handleStart(s wire.UDPStartPacket, addr *net.UDPAddr) {
 			delete(e.finished, k)
 		}
 	}
-	sess := &udpSession{streams: make(map[uint32]chan udpPacket, len(s.StreamIDs))}
-	for _, id := range s.StreamIDs {
-		sess.streams[id] = make(chan udpPacket, udpStreamQueue)
-	}
+	sess := newUDPSession(s.StreamIDs)
 	e.sessions[s.SessionKey] = sess
 	e.mu.Unlock()
 	go e.receiveFile(s, addr, sess)
@@ -278,14 +344,24 @@ func (e *udpEndpoint) receiveInto(s wire.UDPStartPacket, ctrl *net.UDPAddr, sess
 	}
 	dst := &countingWriterAt{w: out, clock: &handle.s.clock, onWrite: handle.Add}
 	t := e.tuning.Merge(tuning.Tuning{UDPAckEveryPackets: s.AckEveryPackets, UDPAckEveryMs: s.AckEveryMs})
-	streams := make(map[uint32]udpdataplane.Transport, len(sess.streams))
-	for id, ch := range sess.streams {
+	transport := func(id uint32, ch chan udpPacket) udpdataplane.Transport {
+		handle.s.clock.goroutines.Add(1) // approximate once streams come and go
 		// ACKs leave through the port's sockets in turn.
-		streams[id] = &chanTransport{ch: ch, conn: e.conns[int(id)%len(e.conns)], clock: &handle.s.clock}
+		return &chanTransport{ch: ch, conn: e.conns[int(id)%len(e.conns)], clock: &handle.s.clock}
 	}
-	handle.s.clock.goroutines.Store(int64(len(streams)))
+	sess.mu.Lock()
+	start := *sess.streams.Load()
+	streams := make(map[uint32]udpdataplane.Transport, len(start))
+	for id, ch := range start {
+		streams[id] = transport(id, ch)
+	}
+	sess.transport, sess.added = transport, make(chan udpdataplane.AddedStream, udpMaxFileStreams)
+	sess.mu.Unlock()
 	err = udpdataplane.Receive(e.ctx, udpdataplane.ReceiveConfig{
 		Streams:         streams,
+		Added:           sess.added,
+		Retired:         sess.retire,
+		Activity:        &sess.activity,
 		SessionKey:      s.SessionKey,
 		Collector:       handle.j.counters,
 		ExpectedSize:    s.FileSize,
@@ -306,9 +382,13 @@ func (e *udpEndpoint) closeSessions() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for k, s := range e.sessions {
-		for _, ch := range s.streams {
-			close(ch)
+		s.mu.Lock()
+		for _, ch := range *s.streams.Load() {
+			if ch != nil {
+				close(ch)
+			}
 		}
+		s.mu.Unlock()
 		delete(e.sessions, k)
 	}
 }

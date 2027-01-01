@@ -2,9 +2,12 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -142,8 +145,8 @@ func runTransfer(cmd *cobra.Command, a *app, o *transferOpts, args []string) err
 	}
 	out := cmd.OutOrStdout()
 	if o.detach {
-		if a.jsonOut {
-			return printProto(out, job)
+		if a.machine() {
+			return a.emit(out, job, nil)
 		}
 		fmt.Fprintf(out, "started job %s on %s\nwatch with: grover job watch %s --node %s\n", job.JobId, srcConn.Node.Name, job.JobId, srcConn.Node.Name)
 		return nil
@@ -166,14 +169,14 @@ func runTransfer(cmd *cobra.Command, a *app, o *transferOpts, args []string) err
 
 // watchJob shows live progress until the job ends.
 func watchJob(ctx context.Context, a *app, c *client.Conn, id string, interval time.Duration, out io.Writer) (*pb.Job, error) {
-	live := isTTY(out) && !a.jsonOut
+	live := isTTY(out) && !a.machine()
 	view := newScreen(out)
-	var lastPrint time.Time
+	lastPrint := time.Now() // without a terminal, a line every 10 s; short jobs print only the summary
 	var prev ends
 	var peerRetry time.Time // when to ask an unresponsive receiving node again
 	return orchestrate.Watch(ctx, c, id, interval, pb.FileView_FILE_VIEW_NONE, func(j *pb.Job) {
 		switch {
-		case a.jsonOut:
+		case a.machine():
 		case live && j.GetRole() == pb.EndpointRole_ENDPOINT_ROLE_SOURCE && !orchestrate.IsTerminal(j.State):
 			now := ends{src: j}
 			if start := time.Now(); start.After(peerRetry) {
@@ -189,21 +192,24 @@ func watchJob(ctx context.Context, a *app, c *client.Conn, id string, interval t
 			view.draw(now.liveLines(recent))
 			prev = now
 		case live:
-			view.draw([]string{progressLine(j)})
-		case time.Since(lastPrint) >= 10*time.Second || orchestrate.IsTerminal(j.State):
+			view.draw([]string{liveHeader(j), progressBody(j)})
+		case orchestrate.IsTerminal(j.State): // the summary follows
+		case time.Since(lastPrint) >= 10*time.Second:
 			fmt.Fprintln(out, progressLine(j))
 			lastPrint = time.Now()
 		}
 	})
 }
 
-// reportFinal prints the result and turns a failed job into a non-zero exit.
+// reportFinal prints the result, with every node's energy for the job, and
+// turns a failed job into a non-zero exit.
 func reportFinal(a *app, out io.Writer, c *client.Conn, j *pb.Job, files bool) error {
 	e := ends{src: j}
 	if full, err := a.getBoth(context.Background(), c, j.JobId, fileView(files)); err == nil {
 		e = full
 	}
-	if err := a.printEnds(out, e); err != nil {
+	r := a.withEnergy(context.Background(), a.newReport(e, c))
+	if err := a.printReport(out, r); err != nil {
 		return err
 	}
 	if j.State != pb.RuntimeState_RUNTIME_STATE_DONE {
@@ -212,23 +218,119 @@ func reportFinal(a *app, out io.Writer, c *client.Conn, j *pb.Job, files bool) e
 	return nil
 }
 
-// printEnds prints a job with the metrics of both nodes. JSON is one object
-// per node.
-func (a *app) printEnds(out io.Writer, e ends) error {
-	job := e.src
-	if job == nil {
-		job = e.dst
+// printReport prints a job from every node on its path.
+func (a *app) printReport(out io.Writer, r report) error {
+	return a.emit(out, r.proto(), func() error {
+		r.print(out)
+		return nil
+	})
+}
+
+// printReports prints several jobs: a list for -f, one after another, each
+// top down, for people.
+func (a *app) printReports(out io.Writer, rs []report) error {
+	list := make([]*pb.JobReport, len(rs))
+	for i, r := range rs {
+		list[i] = r.proto()
 	}
-	if a.jsonOut {
-		list := &pb.JobList{}
-		for _, j := range []*pb.Job{e.src, e.dst} {
-			if j != nil {
-				list.Jobs = append(list.Jobs, j)
+	return a.emit(out, list, func() error {
+		for i, r := range rs {
+			if i > 0 {
+				fmt.Fprintln(out, "\n"+strings.Repeat("─", 40)+"\n")
+			}
+			r.print(out)
+		}
+		return nil
+	})
+}
+
+// watchJobs follows jobs until all have ended, one live block per job.
+func watchJobs(ctx context.Context, a *app, conns []*client.Conn, ids []string, interval time.Duration, out io.Writer) ([]*pb.Job, error) {
+	if len(ids) == 1 {
+		j, err := watchJob(ctx, a, conns[0], ids[0], interval, out)
+		return []*pb.Job{j}, err
+	}
+	live := isTTY(out) && !a.machine()
+	var mu sync.Mutex
+	latest := make([]*pb.Job, len(ids))
+	finals := make([]*pb.Job, len(ids))
+	errs := make([]error, len(ids))
+	var wg sync.WaitGroup
+	for i := range ids {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			finals[i], errs[i] = orchestrate.Watch(ctx, conns[i], ids[i], interval, pb.FileView_FILE_VIEW_NONE, func(j *pb.Job) {
+				mu.Lock()
+				latest[i] = j
+				mu.Unlock()
+			})
+		}()
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	view := newScreen(out)
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	var lastPrint time.Time
+	for {
+		ended := false
+		select {
+		case <-done:
+			ended = true
+		case <-tick.C:
+		}
+		mu.Lock()
+		var lines []string
+		for i, j := range latest {
+			switch {
+			case j == nil:
+				lines = append(lines, ids[i]+"  waiting")
+			case live && !orchestrate.IsTerminal(j.State):
+				lines = append(lines, liveHeader(j), progressBody(j))
+			default:
+				lines = append(lines, progressLine(j))
 			}
 		}
-		return printProto(out, list)
+		mu.Unlock()
+		switch {
+		case a.machine():
+		case live:
+			view.draw(lines)
+		case ended || time.Since(lastPrint) >= 10*time.Second:
+			fmt.Fprintln(out, strings.Join(lines, "\n"))
+			lastPrint = time.Now()
+		}
+		if ended {
+			return finals, errors.Join(errs...)
+		}
 	}
-	printJobSummary(out, job, e.metricLines())
+}
+
+// reportFinals prints each ended job from every node on its path, with
+// energy, and fails if any did not finish.
+func reportFinals(a *app, out io.Writer, conns []*client.Conn, finals []*pb.Job, files bool) error {
+	if len(finals) == 1 {
+		return reportFinal(a, out, conns[0], finals[0], files)
+	}
+	var rs []report
+	var failed []string
+	for i, j := range finals {
+		e := ends{src: j}
+		if full, err := a.getBoth(context.Background(), conns[i], j.JobId, fileView(files)); err == nil {
+			e = full
+		}
+		rs = append(rs, a.withEnergy(context.Background(), a.newReport(e, conns[i])))
+		if j.State != pb.RuntimeState_RUNTIME_STATE_DONE {
+			failed = append(failed, j.JobId+" "+stateName(j.State))
+		}
+	}
+	if err := a.printReports(out, rs); err != nil {
+		return err
+	}
+	if len(failed) > 0 {
+		return errorf("%s", strings.Join(failed, ", "))
+	}
 	return nil
 }
 

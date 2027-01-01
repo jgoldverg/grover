@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -10,9 +9,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
-
 	"github.com/jgoldverg/grover/internal/pb"
 )
 
@@ -20,21 +16,6 @@ func errorf(format string, args ...any) error { return fmt.Errorf(format, args..
 
 // table returns a tabwriter; call Flush when done.
 func table(w io.Writer) *tabwriter.Writer { return tabwriter.NewWriter(w, 0, 0, 2, ' ', 0) }
-
-func printProto(w io.Writer, m proto.Message) error {
-	b, err := protojson.MarshalOptions{Multiline: true, Indent: "  ", EmitUnpopulated: true}.Marshal(m)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintln(w, string(b))
-	return err
-}
-
-func printJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(v)
-}
 
 func stateName(s pb.RuntimeState) string {
 	return strings.ToLower(strings.TrimPrefix(s.String(), "RUNTIME_STATE_"))
@@ -154,53 +135,6 @@ func parseSize(raw string) (uint64, error) {
 	return uint64(v * mult), nil
 }
 
-// printJobSummary prints a multi-line summary of a job.
-func printJobSummary(w io.Writer, j *pb.Job, metrics []string) {
-	t := table(w)
-	fmt.Fprintf(t, "job\t%s\n", j.GetJobId())
-	fmt.Fprintf(t, "role\t%s\n", roleName(j.GetRole()))
-	fmt.Fprintf(t, "state\t%s\n", stateName(j.GetState()))
-	if j.GetRouteId() != "" {
-		fmt.Fprintf(t, "route\t%s\n", j.GetRouteId())
-	}
-	fmt.Fprintf(t, "protocol\t%s\n", protoName(j.GetProtocol()))
-	fmt.Fprintf(t, "destination\t%s %s\n", j.GetDestination(), dataSuffix(j))
-	fmt.Fprintf(t, "files\t%d done, %d failed, %d active of %d\n", j.GetFilesDone(), j.GetFilesFailed(), j.GetFilesActive(), j.GetFilesTotal())
-	fmt.Fprintf(t, "bytes\t%s of %s (%s)\n", formatBytes(j.GetBytesDone()), formatBytes(j.GetBytesTotal()), percent(j.GetBytesDone(), j.GetBytesTotal()))
-	if j.GetFinishedAtUnixNano() == 0 {
-		fmt.Fprintf(t, "throughput\t%s now, %s average\n", formatRate(j.GetCurrentBps()), formatRate(j.GetAverageBps()))
-	} else {
-		fmt.Fprintf(t, "throughput\t%s\n", formatRate(j.GetAverageBps()))
-	}
-	fmt.Fprintf(t, "elapsed\t%s\n", formatDuration(jobElapsed(j)))
-	if tu := j.GetTuning(); tu != nil {
-		fmt.Fprintf(t, "tuning\tconcurrency=%d parallelism=%d chunk=%s", tu.GetConcurrency(), tu.GetParallelism(), formatBytes(tu.GetChunkSizeBytes()))
-		if j.GetProtocol() == pb.DataProtocol_DATA_PROTOCOL_UDP {
-			mtu := "auto"
-			if tu.GetUdpMtu() != 0 {
-				mtu = fmt.Sprint(tu.GetUdpMtu())
-			}
-			fmt.Fprintf(t, " mtu=%s window=%d flow=%s", mtu, tu.GetUdpWindowPackets(), tu.GetUdpFlowControl())
-		}
-		fmt.Fprintln(t)
-	}
-	for _, line := range metrics {
-		fmt.Fprintln(t, line)
-	}
-	if j.GetError() != "" {
-		fmt.Fprintf(t, "error\t%s\n", j.GetError())
-	}
-	t.Flush()
-	printFiles(w, j.GetFiles())
-}
-
-func dataSuffix(j *pb.Job) string {
-	if j.GetDestinationData().GetPort() == 0 {
-		return ""
-	}
-	return "(via " + endpointLabel(j.GetDestinationData()) + ")"
-}
-
 func printFiles(w io.Writer, files []*pb.FileState) {
 	if len(files) == 0 {
 		return
@@ -221,17 +155,29 @@ func printFiles(w io.Writer, files []*pb.FileState) {
 	t.Flush()
 }
 
-// progressLine is the single-line live view of a running job.
+// progressLine is one line about a job: which, how far, at what tuning.
 func progressLine(j *pb.Job) string {
 	if j.GetFinishedAtUnixNano() != 0 {
-		return fmt.Sprintf("%s  %s  files %d/%d  %s  %s", stateName(j.GetState()), formatBytes(j.GetBytesDone()),
+		return fmt.Sprintf("%s  %s  %s  files %d/%d  %s  %s", j.GetJobId(), stateName(j.GetState()), formatBytes(j.GetBytesDone()),
 			j.GetFilesDone(), j.GetFilesTotal(), formatRate(j.GetAverageBps()), formatDuration(jobElapsed(j)))
 	}
-	return fmt.Sprintf("%s  %s  %s/%s  files %d/%d  %s  streams %d  %s",
-		stateName(j.GetState()), percent(j.GetBytesDone(), j.GetBytesTotal()),
+	return fmt.Sprintf("%s  %s  %s  %s/%s  files %d/%d  %s  c %d  P %d  streams %d  %s",
+		j.GetJobId(), stateName(j.GetState()), percent(j.GetBytesDone(), j.GetBytesTotal()),
 		formatBytes(j.GetBytesDone()), formatBytes(j.GetBytesTotal()),
-		j.GetFilesDone(), j.GetFilesTotal(), formatRate(j.GetCurrentBps()), j.GetStreamsActive(),
+		j.GetFilesDone(), j.GetFilesTotal(), formatRate(j.GetCurrentBps()),
+		j.GetTuning().GetConcurrency(), j.GetTuning().GetParallelism(), j.GetStreamsActive(),
 		formatDuration(jobElapsed(j)))
+}
+
+// progressBody is a running job's progress under liveHeader.
+func progressBody(j *pb.Job) string {
+	paused := ""
+	if n := j.GetFilesPaused(); n > 0 {
+		paused = fmt.Sprintf(", %d paused", n)
+	}
+	return fmt.Sprintf("  %s  %s of %s  files %d/%d (%d active%s)  %s",
+		percent(j.GetBytesDone(), j.GetBytesTotal()), formatBytes(j.GetBytesDone()), formatBytes(j.GetBytesTotal()),
+		j.GetFilesDone(), j.GetFilesTotal(), j.GetFilesActive(), paused, formatRate(j.GetCurrentBps()))
 }
 
 // isTTY reports whether w is an interactive terminal.

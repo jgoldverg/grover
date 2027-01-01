@@ -58,15 +58,23 @@ func TestOldFormatRoutesAreSkippedAndKept(t *testing.T) {
 	}
 }
 
+func TestRelayCanBeTheDialer(t *testing.T) {
+	r, err := Normalize(&pb.Route{Name: "x", A: "a", B: "b", Via: []string{"r"}, Dialer: "r"})
+	if err != nil || r.Dialer != "r" {
+		t.Fatalf("a relay as dialer: %v %v", r, err)
+	}
+}
+
 func TestNormalizeRejects(t *testing.T) {
 	for name, r := range map[string]*pb.Route{
-		"no name":        {A: "a", B: "b"},
-		"slash in name":  {Name: "a/b", A: "a", B: "b"},
-		"one end":        {Name: "x", A: "a"},
-		"same ends":      {Name: "x", A: "a", B: "a"},
-		"unknown dialer": {Name: "x", A: "a", B: "b", Dialer: "c"},
-		"relay is end":   {Name: "x", A: "a", B: "b", Via: []string{"b"}},
-		"path relay":     {Name: "x", A: "a", B: "b", Via: []string{"/tmp"}},
+		"no name":         {A: "a", B: "b"},
+		"slash in name":   {Name: "a/b", A: "a", B: "b"},
+		"one end":         {Name: "x", A: "a"},
+		"same ends":       {Name: "x", A: "a", B: "a"},
+		"unknown dialer":  {Name: "x", A: "a", B: "b", Dialer: "c"},
+		"dialer off path": {Name: "x", A: "a", B: "b", Via: []string{"r"}, Dialer: "c"},
+		"relay is end":    {Name: "x", A: "a", B: "b", Via: []string{"b"}},
+		"path relay":      {Name: "x", A: "a", B: "b", Via: []string{"/tmp"}},
 	} {
 		if _, err := Normalize(r); err == nil {
 			t.Errorf("%s: expected error", name)

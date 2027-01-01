@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -44,11 +43,12 @@ func energyWatch(a *app) *cobra.Command {
 node: total watts over the window, with now/avg/min/peak and the watts of each
 RAPL domain (packages, dram). Nodes without RAPL say so. Ctrl-C stops.
 
-Without a terminal (piped) or with --json it prints one line per sample per
-node instead, to log or plot elsewhere.`,
+Without a terminal (piped), or with -f, it prints one line per sample per
+node instead, to log or plot elsewhere: -f json is one JSON object per line.`,
 		Example: `  grover energy watch                     # every profile
   grover energy watch tacc uc slc
-  grover energy watch tacc --json > tacc-power.jsonl`,
+  grover energy watch tacc -f json > tacc-power.jsonl
+  grover energy watch tacc -f '{{.node}} {{.totalWatts}}'`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			names := args
 			if len(names) == 0 {
@@ -60,7 +60,7 @@ node instead, to log or plot elsewhere.`,
 			feeds := make([]*energyFeed, len(names))
 			var mu sync.Mutex
 			lines := make(chan string, 64) // streamed output without a terminal
-			term := !a.jsonOut && isTerminal(cmd.OutOrStdout())
+			term := !a.machine() && isTerminal(cmd.OutOrStdout())
 			var wg sync.WaitGroup
 			for i, name := range names {
 				feeds[i] = &energyFeed{name: a.cfg.NameOf(name)}
@@ -79,7 +79,11 @@ node instead, to log or plot elsewhere.`,
 						}
 						mu.Unlock()
 						if !term {
-							lines <- sampleLine(feeds[i].name, s, a.jsonOut)
+							l, err := a.sampleLine(feeds[i].name, s)
+							if err != nil {
+								l = err.Error()
+							}
+							lines <- l
 						}
 					})
 					mu.Lock()
@@ -177,20 +181,26 @@ func energyError(err error) string {
 }
 
 // sampleLine is one sample as text or JSON, for logs and pipes.
-func sampleLine(node string, s *pb.EnergySample, asJSON bool) string {
-	if asJSON {
-		domains := map[string]float64{}
-		for _, d := range s.GetDomains() {
-			domains[d.GetName()] = round2(d.GetWatts())
-		}
-		b, _ := json.Marshal(map[string]any{
-			"node": node, "time": time.Unix(0, s.GetTimestampUnixNano()).UTC().Format(time.RFC3339Nano),
-			"total_watts": round2(s.GetTotalWatts()), "domains": domains, "running_jobs": s.GetRunningJobs(),
-		})
-		return string(b)
+// energyRecord is one sample of one node, for -f.
+type energyRecord struct {
+	Node        string             `json:"node"`
+	Time        string             `json:"time"`
+	TotalWatts  float64            `json:"totalWatts"`
+	Domains     map[string]float64 `json:"domains"`
+	RunningJobs uint32             `json:"runningJobs"`
+}
+
+func (a *app) sampleLine(node string, s *pb.EnergySample) (string, error) {
+	if !a.machine() {
+		return fmt.Sprintf("%s %s %.1f W  %s  jobs %d", time.Unix(0, s.GetTimestampUnixNano()).Format("15:04:05"), node,
+			s.GetTotalWatts(), domainWatts(s), s.GetRunningJobs()), nil
 	}
-	return fmt.Sprintf("%s %s %.1f W  %s  jobs %d", time.Unix(0, s.GetTimestampUnixNano()).Format("15:04:05"), node,
-		s.GetTotalWatts(), domainWatts(s), s.GetRunningJobs())
+	rec := energyRecord{Node: node, Time: time.Unix(0, s.GetTimestampUnixNano()).UTC().Format(time.RFC3339Nano),
+		TotalWatts: round2(s.GetTotalWatts()), Domains: map[string]float64{}, RunningJobs: s.GetRunningJobs()}
+	for _, d := range s.GetDomains() {
+		rec.Domains[d.GetName()] = round2(d.GetWatts())
+	}
+	return a.line(rec)
 }
 
 func round2(v float64) float64 { return math.Round(v*100) / 100 }

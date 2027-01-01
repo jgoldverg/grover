@@ -28,6 +28,10 @@ enum ConnectionOrigin {
   CONNECTION_ORIGIN_UNSPECIFIED = 0;
   CONNECTION_ORIGIN_SOURCE = 1;
   CONNECTION_ORIGIN_DESTINATION = 2;
+  // TCP: a relay that cannot be reached opens the connections, to the source
+  // and to the destination, which both listen, and joins each pair
+  // (CreateForwardRequest.dial_source).
+  CONNECTION_ORIGIN_RELAY = 3;
 }
 
 enum RuntimeState {
@@ -37,6 +41,7 @@ enum RuntimeState {
   RUNTIME_STATE_DONE = 3;
   RUNTIME_STATE_ABORTED = 4;
   RUNTIME_STATE_FAILED = 5;
+  RUNTIME_STATE_PAUSED = 6; // a file set aside when concurrency was lowered; resumes where it stopped
 }
 
 message DataEndpoint {
@@ -59,6 +64,7 @@ message Tuning {
   string udp_flow_control = 12;      // fixed | bbr
   uint32 udp_gso_segments = 13;      // UDP packets per send with UDP GSO; 0 = automatic, 1 = off
   string udp_zerocopy = 14;          // auto (default) | on | off: send without copying (MSG_ZEROCOPY)
+  uint64 piece_size_bytes = 15;      // bytes a stream takes from a file at a time; 0 = automatic
 }
 
 message Stats {
@@ -228,6 +234,7 @@ message Forward {
   // packet must carry. Empty otherwise.
   DataEndpoint check_in = 12;
   bytes check_in_secret = 13;
+  DataEndpoint dial_source = 14; // the forward opens both connections (CreateForwardRequest.dial_source)
 }
 
 message CreateForwardRequest {
@@ -241,6 +248,17 @@ message CreateForwardRequest {
   // check-in packet carrying Forward.check_in_secret and sends to wherever it
   // came from. egress is then left empty.
   bool egress_from_receiver = 6;
+  // TCP only: this relay opens both connections (it cannot be reached, e.g.
+  // behind NAT). It keeps `connections` pairs open, redialing when one drops:
+  // each pair is a connection to dial_source (the source's endpoint, or the
+  // relay before this one) and one to egress, joined byte for byte. To each
+  // it presents the token of the endpoint at the far end (source_token,
+  // egress_token), as a dialing endpoint would; relays in between pass the
+  // handshake through. Such a forward has no ingress.
+  DataEndpoint dial_source = 7;
+  bytes source_token = 8;
+  bytes egress_token = 9;
+  uint32 connections = 10;
 }
 
 message ForwardRef { string forward_id = 1; }
@@ -512,6 +530,7 @@ message Job {
   string destination_control = 29; // control address of the receiving node
   SendMetrics send = 30;           // role SOURCE
   ReceiveMetrics receive = 31;     // role DESTINATION
+  uint32 files_paused = 32;        // of files_active: started, set aside until a concurrency slot frees
 }
 
 message StartJobRequest {
@@ -526,6 +545,23 @@ message GetJobRequest { string job_id = 1; FileView files = 2; }
 message ListJobsRequest { string route_id = 1; }
 message JobList { repeated Job jobs = 1; }
 message JobRef { string job_id = 1; }
+// JobReport is a job seen from every node on its path: what the CLI prints
+// for a finished transfer and for job get. Energy is each node's whole-node
+// energy over the job's time, from its energy log; relays have no job view
+// but do have energy.
+message JobReport {
+  Job source = 1;
+  Job destination = 2;
+  repeated NodeJobEnergy energy = 3; // in path order: source, relays, destination
+}
+
+message NodeJobEnergy {
+  string node = 1;        // profile name
+  string role = 2;        // source | relay | destination
+  double joules = 3;      // whole node, from the job's start to its end
+  string unavailable = 4; // why there is no number (no energy monitor, node unreachable)
+}
+
 message TuneJobRequest { string job_id = 1; Tuning tuning = 2; }
 message WatchJobRequest { string job_id = 1; uint32 interval_ms = 2; FileView files = 3; }
 message DeletePathRequest { string path = 1; }

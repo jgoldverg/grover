@@ -56,6 +56,26 @@ data:  source ──dial──> relay1 ──> relay2 ──> D
 data:  D ──dial──> relayN ──> … ──> S;  bytes then flow S -> D on those connections
 ```
 
+**connect-from relay** (a relay dials both ways; for an outbound-only relay,
+TCP):
+
+```
+1. destination.PrepareEndpoint(DESTINATION)   -> listener D + token
+2. relays after R, last to first: CreateForward(egress = next)  -> ingress
+3. source.PrepareEndpoint(SOURCE)             -> listener S + token
+4. relays before R, first to last: CreateForward(egress = next) -> ingress
+5. R: CreateForward(dial_source, source token, egress, destination token, N)
+   -> R keeps N pairs open: it dials toward D, then toward S, presents each
+      endpoint's token as a dialing endpoint would (relays between pass the
+      handshake through), and joins the two connections
+6. source.CreateSession{source endpoint}
+data:  S <──dial── … R ──dial──> … D;  bytes flow S -> D on the joined pairs
+```
+
+Neither end changes: S listens as for connect-from destination, D as for
+connect-from source. R has no listening port. The hop is recorded with
+`method = "dials-both"`.
+
 Each "next" above is an address resolved for that hop (`orchestrate/address.go`):
 the listener's addresses on subnets shared with the dialer, narrowest first
 (`NodeControl.GetInfo`), then its `data_advertise_host` if set. The dialer
@@ -133,20 +153,32 @@ sessions. The next transfer opens new ones.
 3. Schedule files with live `concurrency` (`transfer/manager.go`). Each file
    gets a tuning snapshot and goes to an executor:
    - **local** – copy on this node.
-   - **tcp** (`tcp_send.go`) – split into `parallelism` ranges. Each range is
-     sent on a pooled, authenticated connection and acknowledged by the
-     destination after `fsync`. Broken connections are retried on a fresh one.
-     Errors the destination reports are not retried.
-   - **udp** (`udp_send.go`) – START → READY handshake on stream 1's socket,
-     then up to `parallelism` `udpdataplane` streams, one socket each, that take chunks of the
-     file (a quarter of a stream's share, 1–64 MiB) from a list they share, so
-     a fast stream sends more and none idles while a slow one finishes; then
-     START until DONE (the file is synced).
+   - **tcp** (`tcp_send.go`) – `parallelism` workers take pieces of the file
+     from its piece list (`pieces.go`; `piece_size`, or automatically a quarter
+     of a stream's share of what is left, 4–64 MiB). Each piece is sent on a pooled, authenticated connection and
+     acknowledged by the destination after `fsync`. Broken connections are
+     retried on a fresh one. Errors the destination reports are not retried.
+   - **udp** (`udp_send.go`) – START → READY handshake on the control socket,
+     then `parallelism` `udpdataplane` streams, one socket each, that take
+     pieces from the file's piece list (automatic size 1–64 MiB), so a fast
+     stream sends more and none idles while a slow one finishes; then START
+     until DONE (the file is synced). A stopped stream sends nothing new from
+     its next packet: it gives the unread rest of its piece back to the list,
+     resends until everything it sent is acknowledged, and exits. New streams
+     always get an id the file has not used; the receiver creates a stream on
+     its first packet (at most 1024 ids per file) and retires one after 30 s
+     of silence. While no stream sends (paused), START repeats every 5 s so
+     the receiver does not time the file out.
 4. Release resources, then publish the terminal state. A client that sees
    DONE can immediately start the next job on the session.
 
-`TuneJob` changes tuning: concurrency applies at once, everything else applies
-to files that start afterwards.
+`TuneJob` changes tuning while the job runs. Concurrency, parallelism and
+piece size apply at once to files in flight, over TCP and UDP. More
+parallelism starts streams; less stops streams (TCP after the piece they are
+sending, UDP from the next packet, after draining). Less concurrency pauses
+the newest files the same way (state `paused`), and a freed slot resumes a
+paused file, where it stopped, before a new file starts. Everything else
+applies to files that start afterwards.
 
 ## Data-plane wire formats (`internal/wire`)
 

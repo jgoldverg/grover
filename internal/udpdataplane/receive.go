@@ -17,6 +17,7 @@ import (
 const (
 	defaultIdleTimeout = 30 * time.Second
 	defaultLinger      = time.Second
+	defaultRetireAfter = 30 * time.Second
 	defaultAckPackets  = 32
 	defaultAckEvery    = 5 * time.Millisecond
 	receivePollEvery   = 250 * time.Millisecond
@@ -45,6 +46,27 @@ type ReceiveConfig struct {
 	// Linger keeps answering retransmissions after completion so the sender
 	// sees its final ACK. Negative disables lingering.
 	Linger time.Duration
+
+	// Added delivers streams that join after Receive started: the sender
+	// opened more streams mid-file. Nil means the streams are fixed.
+	Added <-chan AddedStream
+	// RetireAfter ends a stream's receiver once it has had no packets for
+	// this long: the sender stopped it (it drained, so nothing of it is
+	// outstanding) or gave up on it, which a sender does after 15 s without
+	// ACKs. Retired is told its id, so later packets for it are dropped
+	// rather than received as a new stream. Zero means 30 s; negative never.
+	RetireAfter time.Duration
+	Retired     func(id uint32)
+	// Activity, when set, is the file's last-activity clock (unix
+	// nanoseconds) that IdleTimeout runs from, so the caller can keep a
+	// paused file alive; Receive also stamps it on every data packet.
+	Activity *atomic.Int64
+}
+
+// AddedStream is a stream that joined a file mid-transfer.
+type AddedStream struct {
+	ID        uint32
+	Transport Transport
 }
 
 // PacketLender is a Transport that hands over the buffer a packet arrived in
@@ -62,7 +84,7 @@ type receiveFile struct {
 	cfg      ReceiveConfig
 	dst      io.WriterAt
 	written  atomic.Uint64
-	lastData atomic.Int64  // unix nanoseconds, on any stream
+	lastData *atomic.Int64 // unix nanoseconds, on any stream (or cfg.Activity)
 	done     chan struct{} // closed once every byte is written
 	finish   sync.Once
 	failure  sync.Once
@@ -108,8 +130,9 @@ type receiveStream struct {
 	sinceAck int                 // packets
 	lastAck  time.Time
 
-	highest uint32 // highest sequence received
-	gaps    int    // holes last reported to the collector
+	highest uint32    // highest sequence received
+	gaps    int       // holes last reported to the collector
+	last    time.Time // last packet, or when the receiver started
 }
 
 func Receive(ctx context.Context, cfg ReceiveConfig, dst io.WriterAt) error {
@@ -133,12 +156,18 @@ func Receive(ctx context.Context, cfg ReceiveConfig, dst io.WriterAt) error {
 	if cfg.Linger == 0 {
 		cfg.Linger = defaultLinger
 	}
+	if cfg.RetireAfter == 0 {
+		cfg.RetireAfter = defaultRetireAfter
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	f := &receiveFile{cfg: cfg, dst: dst, done: make(chan struct{}), cancel: cancel}
+	f := &receiveFile{cfg: cfg, dst: dst, done: make(chan struct{}), cancel: cancel, lastData: cfg.Activity}
+	if f.lastData == nil {
+		f.lastData = new(atomic.Int64)
+	}
 	f.lastData.Store(time.Now().UnixNano())
 	var wg sync.WaitGroup
-	for id, tr := range cfg.Streams {
+	start := func(id uint32, tr Transport) {
 		r := newReceiver(f, id, tr)
 		wg.Add(1)
 		go func() {
@@ -148,6 +177,30 @@ func Receive(ctx context.Context, cfg ReceiveConfig, dst io.WriterAt) error {
 			}
 		}()
 	}
+	for id, tr := range cfg.Streams {
+		start(id, tr)
+	}
+	// Streams may all retire while the file is paused, so this loop, not
+	// the stream receivers, decides when the file is over: written, failed,
+	// or idle too long.
+	idle := time.NewTicker(receivePollEvery)
+	defer idle.Stop()
+	for !f.isDone() && ctx.Err() == nil {
+		select {
+		case a := <-cfg.Added:
+			if a.ID == 0 || a.Transport == nil {
+				f.fail(errors.New("added stream needs a non-zero id and a transport"))
+				continue
+			}
+			start(a.ID, a.Transport)
+		case <-idle.C:
+			if since := time.Since(time.Unix(0, f.lastData.Load())); since > cfg.IdleTimeout && !f.isDone() {
+				f.fail(fmt.Errorf("udp receive idle for %s: received %d of %d bytes", since.Round(time.Second), f.written.Load(), cfg.ExpectedSize))
+			}
+		case <-f.done:
+		case <-ctx.Done():
+		}
+	}
 	wg.Wait()
 	return f.err
 }
@@ -156,7 +209,7 @@ func newReceiver(f *receiveFile, id uint32, tr Transport) *receiver {
 	lender, _ := tr.(PacketLender)
 	return &receiver{
 		f: f, cfg: f.cfg, transport: tr, lender: lender,
-		st:     &receiveStream{id: id, received: udpwire.NewSackTracker(), lastAck: time.Now()},
+		st:     &receiveStream{id: id, received: udpwire.NewSackTracker(), lastAck: time.Now(), last: time.Now()},
 		ackBuf: make([]byte, udpwire.StatusHeaderLen+udpwire.MaxSackRanges*udpwire.SackBlockLen),
 	}
 }
@@ -200,8 +253,11 @@ func (r *receiver) run(ctx context.Context) error {
 			}
 		case isTimeout(err):
 			r.sendDueAcks()
-			if idle := time.Since(time.Unix(0, r.f.lastData.Load())); idle > r.cfg.IdleTimeout && !r.f.isDone() {
-				return fmt.Errorf("udp receive idle for %s: received %d of %d bytes", idle.Round(time.Second), r.f.written.Load(), r.cfg.ExpectedSize)
+			if r.cfg.RetireAfter > 0 && time.Since(r.st.last) > r.cfg.RetireAfter && !r.f.isDone() {
+				if r.cfg.Retired != nil {
+					r.cfg.Retired(r.st.id)
+				}
+				return nil // the file goes on without this stream
 			}
 		case errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF):
 			if r.f.isDone() {
@@ -243,7 +299,9 @@ func (r *receiver) handle(p []byte, addr *net.UDPAddr) error {
 	} else if addr != nil && (!addr.IP.Equal(st.remote.IP) || addr.Port != st.remote.Port) {
 		return nil
 	}
-	r.f.lastData.Store(time.Now().UnixNano())
+	now := time.Now()
+	st.last = now
+	r.f.lastData.Store(now.UnixNano())
 	r.cfg.Collector.ObservePacketReceive()
 	r.cfg.Collector.ObserveNetworkReceive(len(r.packet.Payload))
 

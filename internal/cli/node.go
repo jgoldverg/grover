@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -78,30 +79,30 @@ func nodeStatus(a *app) *cobra.Command {
 				names = a.allNodes()
 			}
 			checks := a.checkNodes(cmd.Context(), names)
-			if a.jsonOut {
-				type entry struct {
-					Name     string `json:"name"`
-					Up       bool   `json:"up"`
-					RTTMs    int64  `json:"rtt_ms,omitempty"`
-					Error    string `json:"error,omitempty"`
-					Hostname string `json:"hostname,omitempty"`
-					Build    string `json:"build,omitempty"`
-					Started  int64  `json:"started_at_unix_nano,omitempty"`
-					Jobs     uint32 `json:"running_jobs"`
-					Sessions uint32 `json:"sessions"`
+			type entry struct {
+				Name     string `json:"name"`
+				Up       bool   `json:"up"`
+				RTTMs    int64  `json:"rttMs"`
+				Error    string `json:"error"`
+				Hostname string `json:"hostname"`
+				Build    string `json:"build"`
+				Started  int64  `json:"startedAtUnixNano"`
+				Jobs     uint32 `json:"runningJobs"`
+				Sessions uint32 `json:"sessions"`
+			}
+			var entries []entry
+			for _, c := range checks {
+				e := entry{Name: c.name, Up: c.err == nil}
+				if c.err != nil {
+					e.Error = shortError(c.err)
+				} else {
+					e.RTTMs, e.Hostname, e.Build = c.rtt.Milliseconds(), c.status.GetHostname(), buildLabel(c.status.GetBuild())
+					e.Started, e.Jobs, e.Sessions = c.status.GetStartedAtUnixNano(), c.status.GetRunningJobs(), c.status.GetSessions()
 				}
-				var out []entry
-				for _, c := range checks {
-					e := entry{Name: c.name, Up: c.err == nil}
-					if c.err != nil {
-						e.Error = c.err.Error()
-					} else {
-						e.RTTMs, e.Hostname, e.Build = c.rtt.Milliseconds(), c.status.GetHostname(), buildLabel(c.status.GetBuild())
-						e.Started, e.Jobs, e.Sessions = c.status.GetStartedAtUnixNano(), c.status.GetRunningJobs(), c.status.GetSessions()
-					}
-					out = append(out, e)
-				}
-				return printJSON(cmd.OutOrStdout(), out)
+				entries = append(entries, e)
+			}
+			if a.machine() {
+				return a.emit(cmd.OutOrStdout(), entries, nil)
 			}
 			w := cmd.OutOrStdout()
 			t := table(w)
@@ -193,69 +194,90 @@ func shortError(err error) string {
 
 func nodeInfo(a *app) *cobra.Command {
 	return &cobra.Command{
-		Use:   "info [node]",
-		Short: "Describe a node: host, CPU, memory, disks, interfaces, buffers, and defaults",
-		Args:  cobra.MaximumNArgs(1),
+		Use:   "info [node...]",
+		Short: "Describe nodes: host, CPU, memory, disks, interfaces, buffers, and defaults",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := ""
-			if len(args) == 1 {
-				name = args[0]
+			names := args
+			if len(names) == 0 {
+				names = []string{""}
 			}
-			c, err := a.conn(cmd.Context(), name)
-			if err != nil {
+			type described struct {
+				name string
+				d    *pb.NodeDescription
+			}
+			var all []described
+			var errs []error
+			for _, name := range names {
+				c, err := a.conn(cmd.Context(), name)
+				if err == nil {
+					var d *pb.NodeDescription
+					if d, err = c.Nodes.Describe(cmd.Context(), &pb.Empty{}); err == nil {
+						all = append(all, described{a.cfg.NameOf(c.Node.Addr), d})
+					}
+				}
+				if err != nil {
+					errs = append(errs, fmt.Errorf("%s: %s", name, shortError(err)))
+				}
+			}
+			list := make([]*pb.NodeDescription, len(all))
+			for i, x := range all {
+				list[i] = x.d
+			}
+			w := cmd.OutOrStdout()
+			if err := a.emit(w, list, func() error {
+				for i, x := range all {
+					if i > 0 {
+						fmt.Fprintln(w, "\n"+strings.Repeat("─", 40)+"\n")
+					}
+					printDescription(w, x.name, x.d)
+				}
+				return nil
+			}); err != nil {
 				return err
 			}
-			d, err := c.Nodes.Describe(cmd.Context(), &pb.Empty{})
-			if err != nil {
-				return err
-			}
-			if a.jsonOut {
-				return printProto(cmd.OutOrStdout(), d)
-			}
-			printDescription(cmd.OutOrStdout(), a.cfg.NameOf(c.Node.Addr), d)
-			return nil
+			return errors.Join(errs...)
 		},
 	}
 }
 
 func printDescription(w io.Writer, name string, d *pb.NodeDescription) {
 	st := d.GetStatus()
-	t := table(w)
-	row := func(label, format string, args ...any) {
-		fmt.Fprintf(t, "%s\t"+format+"\n", append([]any{label}, args...)...)
-	}
 	b := st.GetBuild()
-	row("node", "%s (%s)   build %s, %s %s/%s   up %s", name, dash(st.GetHostname()), buildLabel(b), b.GetGoVersion(),
-		b.GetOs(), b.GetArch(), formatDuration(time.Since(time.Unix(0, st.GetStartedAtUnixNano())).Round(time.Second)))
+	node := section{}
+	node.add("node", "%s", name)
+	node.add("hostname", "%s", dash(st.GetHostname()))
+	node.add("build", "%s (%s, %s/%s)", buildLabel(b), b.GetGoVersion(), b.GetOs(), b.GetArch())
+	node.add("up", "%s", formatDuration(time.Since(time.Unix(0, st.GetStartedAtUnixNano())).Round(time.Second)))
+
+	host := section{title: "host"}
 	virt := d.GetVirtualization()
 	if virt == "" {
 		virt = "bare metal (or not detected)"
 	}
-	row("host", "%s, kernel %s, %s", dash(d.GetOs()), dash(d.GetKernel()), virt)
-	row("cpu", "%s, %d cores / %d threads", dash(d.GetCpuModel()), d.GetCpuCores(), d.GetCpuThreads())
-	row("memory", "%s total, %s available", formatBytes(d.GetMemoryTotalBytes()), formatBytes(d.GetMemoryAvailableBytes()))
-	for i, f := range d.GetFolders() {
-		label := ""
-		if i == 0 {
-			label = "folders"
-		}
-		disk := fmt.Sprintf("disk %s, %s free", formatBytes(f.GetDiskTotalBytes()), formatBytes(f.GetDiskFreeBytes()))
+	host.add("os", "%s, kernel %s", dash(d.GetOs()), dash(d.GetKernel()))
+	host.add("machine", "%s", virt)
+	host.add("cpu", "%s, %d cores / %d threads", dash(d.GetCpuModel()), d.GetCpuCores(), d.GetCpuThreads())
+	host.add("memory", "%s total, %s available", formatBytes(d.GetMemoryTotalBytes()), formatBytes(d.GetMemoryAvailableBytes()))
+
+	folders := section{title: "folders"}
+	for _, f := range d.GetFolders() {
+		disk := fmt.Sprintf("%s   disk %s, %s free", dash(f.GetPath()), formatBytes(f.GetDiskTotalBytes()), formatBytes(f.GetDiskFreeBytes()))
 		if f.GetError() != "" {
 			disk += " (" + f.GetError() + ")"
 		}
-		row(label, "%-9s %s   %s", f.GetRole(), dash(f.GetPath()), disk)
+		folders.add(f.GetRole(), "%s", disk)
 	}
-	for i, ifc := range d.GetInterfaces() {
-		label := ""
-		if i == 0 {
-			label = "interfaces"
-		}
+
+	ifaces := section{title: "interfaces"}
+	for _, ifc := range d.GetInterfaces() {
 		speed := ""
 		if ifc.GetSpeedMbps() > 0 {
-			speed = fmt.Sprintf("  %d Mb/s", ifc.GetSpeedMbps())
+			speed = fmt.Sprintf("   %d Mb/s", ifc.GetSpeedMbps())
 		}
-		row(label, "%-10s mtu %-6d %s%s", ifc.GetName(), ifc.GetMtu(), strings.Join(ifc.GetAddresses(), " "), speed)
+		ifaces.add(ifc.GetName(), "mtu %-6d %s%s", ifc.GetMtu(), strings.Join(ifc.GetAddresses(), " "), speed)
 	}
+
+	data := section{title: "data plane"}
 	dp := d.GetDataPlane()
 	ports := "OS-chosen"
 	if dp.GetPortMin() != 0 {
@@ -265,31 +287,49 @@ func printDescription(w io.Writer, name string, d *pb.NodeDescription) {
 	if len(dp.GetStunServers()) > 0 {
 		stunServers = strings.Join(dp.GetStunServers(), ", ")
 	}
-	row("data plane", "ports %s, bind %s, advertise %s", ports, dash(dp.GetBindHost()), dash(dp.GetAdvertiseHost()))
-	row("", "stun %s", stunServers)
+	data.add("ports", "%s", ports)
+	data.add("bind", "%s", dash(dp.GetBindHost()))
+	data.add("advertise", "%s", dash(dp.GetAdvertiseHost()))
+	data.add("stun", "%s", stunServers)
+
+	buffers := section{title: "buffers"}
 	bufs := d.GetBuffers()
-	row("buffers", "udp read  wants %s, kernel grants %s", formatBytes(bufs.GetUdpReadWantedBytes()), formatBytes(bufs.GetUdpReadGrantedBytes()))
-	row("", "udp write wants %s, kernel grants %s", formatBytes(bufs.GetUdpWriteWantedBytes()), formatBytes(bufs.GetUdpWriteGrantedBytes()))
+	// Linux reports twice the buffer it grants (half is its own bookkeeping),
+	// so the usable size is half of what it reports.
+	usable := func(granted uint64) string {
+		if b.GetOs() == "linux" {
+			return fmt.Sprintf("%s usable (Linux reports %s)", formatBytes(granted/2), formatBytes(granted))
+		}
+		return formatBytes(granted)
+	}
+	buffers.add("udp read", "wants %s, kernel grants %s", formatBytes(bufs.GetUdpReadWantedBytes()), usable(bufs.GetUdpReadGrantedBytes()))
+	buffers.add("udp write", "wants %s, kernel grants %s", formatBytes(bufs.GetUdpWriteWantedBytes()), usable(bufs.GetUdpWriteGrantedBytes()))
 	keys := make([]string, 0, len(bufs.GetKernel()))
 	for k := range bufs.GetKernel() {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		row("", "%s = %s", k, bufs.GetKernel()[k])
+		buffers.add(k, "%s", bufs.GetKernel()[k])
 	}
-	e := d.GetEnergy()
-	if e.GetMonitoring() {
-		row("energy", "RAPL monitoring on: %s", strings.Join(e.GetDomains(), ", "))
+
+	energy := section{title: "energy"}
+	if e := d.GetEnergy(); e.GetMonitoring() {
+		energy.add("rapl", "on: %s", strings.Join(e.GetDomains(), ", "))
 	} else {
-		row("energy", "RAPL monitoring off")
+		energy.add("rapl", "off")
 	}
+
+	defaults := section{title: "tuning defaults"}
 	tu := d.GetTuningDefaults()
 	mtu := "auto"
 	if tu.GetUdpMtu() != 0 {
 		mtu = fmt.Sprint(tu.GetUdpMtu())
 	}
-	row("defaults", "concurrency %d, parallelism %d, udp mtu %s, flow %s, window %d", tu.GetConcurrency(), tu.GetParallelism(),
-		mtu, tu.GetUdpFlowControl(), tu.GetUdpWindowPackets())
-	t.Flush()
+	defaults.add("concurrency", "%d", tu.GetConcurrency())
+	defaults.add("parallelism", "%d", tu.GetParallelism())
+	defaults.add("udp mtu", "%s", mtu)
+	defaults.add("udp flow", "%s", tu.GetUdpFlowControl())
+	defaults.add("udp window", "%d packets", tu.GetUdpWindowPackets())
+	writeSections(w, []section{node, host, folders, ifaces, data, buffers, energy, defaults})
 }

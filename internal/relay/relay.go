@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -79,6 +80,9 @@ type forward struct {
 }
 
 func (m *Manager) Create(req *pb.CreateForwardRequest) (*pb.Forward, error) {
+	if req.GetDialSource() != nil {
+		return m.createJoin(req)
+	}
 	egress := req.GetEgress()
 	fromReceiver := req.GetEgressFromReceiver()
 	if fromReceiver && req.GetProtocol() != pb.DataProtocol_DATA_PROTOCOL_UDP {
@@ -238,8 +242,6 @@ func (f *forward) runTCP(ctx context.Context) {
 }
 
 func (f *forward) pipeTCP(ctx context.Context, in net.Conn) {
-	f.conns.Add(1)
-	defer f.conns.Add(-1)
 	defer in.Close()
 	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	out, err := d.DialContext(ctx, "tcp", addr(f.pb.Egress))
@@ -249,6 +251,14 @@ func (f *forward) pipeTCP(ctx context.Context, in net.Conn) {
 		return
 	}
 	defer out.Close()
+	f.join(ctx, in, out)
+}
+
+// join copies between two connections until both directions end: in's bytes
+// count as bytesIn, out's as bytesOut.
+func (f *forward) join(ctx context.Context, in, out net.Conn) {
+	f.conns.Add(1)
+	defer f.conns.Add(-1)
 	stop := context.AfterFunc(ctx, func() { _ = in.Close(); _ = out.Close() })
 	defer stop()
 	var wg sync.WaitGroup
@@ -265,6 +275,101 @@ func (f *forward) pipeTCP(ctx context.Context, in net.Conn) {
 	go copyHalf(out, in, &f.bytesIn)
 	go copyHalf(in, out, &f.bytesOut)
 	wg.Wait()
+}
+
+// createJoin makes a TCP forward that opens both of its connections: for a
+// relay nobody can reach (behind NAT or a firewall), joining a source and a
+// destination that both listen. It keeps `connections` pairs open.
+func (m *Manager) createJoin(req *pb.CreateForwardRequest) (*pb.Forward, error) {
+	src, dst := req.GetDialSource(), req.GetEgress()
+	switch {
+	case req.GetProtocol() == pb.DataProtocol_DATA_PROTOCOL_UDP:
+		return nil, errors.New("a relay opens both connections only over tcp")
+	case src.GetHost() == "" || src.GetPort() == 0 || dst.GetHost() == "" || dst.GetPort() == 0:
+		return nil, errors.New("dial_source and egress host and port are required")
+	case len(req.GetSourceToken()) != wire.TokenLen || len(req.GetEgressToken()) != wire.TokenLen:
+		return nil, errors.New("source_token and egress_token are required")
+	}
+	n := int(req.GetConnections())
+	if n <= 0 {
+		n = defaultJoinConnections
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	f := &forward{
+		cancel: cancel, state: pb.RuntimeState_RUNTIME_STATE_RUNNING, buffers: m.buffers,
+		pb: &pb.Forward{
+			ForwardId: uuid.NewString(), RouteId: req.GetRouteId(), SessionId: req.GetSessionId(), HopIndex: req.GetHopIndex(),
+			Protocol: pb.DataProtocol_DATA_PROTOCOL_TCP, Egress: proto.Clone(dst).(*pb.DataEndpoint),
+			DialSource: proto.Clone(src).(*pb.DataEndpoint), CreatedAtUnixNano: time.Now().UnixNano(),
+		},
+	}
+	m.mu.Lock()
+	m.byID[f.pb.ForwardId] = f
+	m.mu.Unlock()
+	srcToken, dstToken := slices.Clone(req.GetSourceToken()), slices.Clone(req.GetEgressToken())
+	for range n {
+		go f.keepJoined(ctx, srcToken, dstToken)
+	}
+	slog.Info("forward created", "forward_id", f.pb.ForwardId, "session_id", f.pb.SessionId, "hop", f.pb.HopIndex,
+		"protocol", "tcp", "dials_source", addr(src), "egress", addr(dst), "connections", n)
+	return f.snapshot(), nil
+}
+
+// defaultJoinConnections matches what a dialing destination keeps open.
+const defaultJoinConnections = 16
+
+// keepJoined keeps one pair open: it dials the destination side, then the
+// source side, authenticates to each as a dialing endpoint would, and joins
+// them, again whenever the pair ends, until the forward is deleted. The
+// destination side goes first, so a source that starts sending on its new
+// connection at once always has somewhere to send to.
+func (f *forward) keepJoined(ctx context.Context, srcToken, dstToken []byte) {
+	backoff := 100 * time.Millisecond
+	for ctx.Err() == nil {
+		out, err := f.dialAuthenticated(ctx, f.pb.Egress, dstToken)
+		if err == nil {
+			var in net.Conn
+			if in, err = f.dialAuthenticated(ctx, f.pb.DialSource, srcToken); err == nil {
+				backoff = 100 * time.Millisecond
+				f.join(ctx, in, out) // in: from the source, carrying the data
+				_ = in.Close()
+			}
+			_ = out.Close()
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			f.errors.Add(1)
+			slog.Debug("relay could not open a connection pair", "forward_id", f.pb.ForwardId, "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 5*time.Second)
+	}
+}
+
+// dialAuthenticated dials ep and presents token, as the endpoint at the far
+// end expects from whoever dials it.
+func (f *forward) dialAuthenticated(ctx context.Context, ep *pb.DataEndpoint, token []byte) (net.Conn, error) {
+	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	c, err := d.DialContext(ctx, "tcp", addr(ep))
+	if err != nil {
+		return nil, err
+	}
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	if err = wire.WriteHello(c, token); err == nil {
+		err = wire.ReadHelloStatus(c)
+	}
+	if err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("%s: %w", addr(ep), err)
+	}
+	_ = c.SetDeadline(time.Time{})
+	return c, nil
 }
 
 type udpKey struct{ session, stream uint32 }

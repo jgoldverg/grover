@@ -186,8 +186,8 @@ func scheduleList(a *app) *cobra.Command {
 					entries = append(entries, e)
 				}
 			}
-			if a.jsonOut {
-				return printJSON(cmd.OutOrStdout(), entries)
+			if a.machine() {
+				return a.emit(cmd.OutOrStdout(), entries, nil)
 			}
 			t := table(cmd.OutOrStdout())
 			fmt.Fprintln(t, "ID\tSTATE\tRUN AT\tROUTE\tJOB\tERROR")

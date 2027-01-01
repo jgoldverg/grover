@@ -44,6 +44,7 @@ type receiveJob struct {
 	failed     int
 	lastErr    string
 	finishedAt time.Time
+	idleSince  time.Time // when the last active stream finished
 	finalize   *time.Timer
 	rate       rateSample
 	stopLoop   chan struct{}
@@ -169,6 +170,7 @@ func (h *receiveHandle) Done(err error) {
 	}
 	j.active--
 	if j.active == 0 {
+		j.idleSince = time.Now()
 		j.finalize = time.AfterFunc(receiveIdleFinalize, func() { h.r.finish(j) })
 	}
 }
@@ -217,7 +219,7 @@ func (j *receiveJob) metricsLocked(c metrics.Snapshot) *pb.ReceiveMetrics {
 			m.QueueDrops += s.queueDrops
 			if s.queue != nil {
 				m.QueueDrops += s.queue.dropped.Load()
-				for _, ch := range s.queue.streams {
+				for _, ch := range *s.queue.streams.Load() {
 					m.QueuePackets += uint64(len(ch))
 					m.QueueCapacity += uint64(cap(ch))
 				}
@@ -233,7 +235,12 @@ func (r *receiver) finish(j *receiveJob) {
 		j.mu.Unlock()
 		return
 	}
-	j.finishedAt = time.Now()
+	// The job ended when its last stream did; the idle wait only confirms
+	// that no more files are coming, so it is not part of the job's time.
+	j.finishedAt = j.idleSince
+	if j.finishedAt.IsZero() {
+		j.finishedAt = time.Now()
+	}
 	j.sampleSocketsLocked()
 	close(j.stopLoop)
 	j.mu.Unlock()

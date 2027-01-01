@@ -21,7 +21,7 @@ type app struct {
 	server     string
 	insecure   bool
 	logLevel   string
-	jsonOut    bool
+	format     string // -f: "" (human), "json", or a Go template
 
 	cfg  config.Client
 	pool *client.Pool
@@ -89,7 +89,7 @@ default node (--profile / --server).`,
 	f.StringVar(&a.server, "server", "", "host:port of the default node (overrides --profile)")
 	f.BoolVar(&a.insecure, "insecure", false, "dial every node without TLS")
 	f.StringVar(&a.logLevel, "log-level", "", "debug|info|warn|error (default from config, else warn)")
-	f.BoolVar(&a.jsonOut, "json", false, "print machine-readable JSON")
+	f.StringVarP(&a.format, "format", "f", "", `output for programs: "json", or a Go template run per item, with the JSON's field names (e.g. '{{.jobId}} {{.state}}')`)
 
 	root.AddCommand(
 		profileCommand(a),

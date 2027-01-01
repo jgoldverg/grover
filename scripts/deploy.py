@@ -334,7 +334,11 @@ RAPL_ROOT_SETUP = (
 
 def probe(config, name):
     """(goos, goarch, has passwordless sudo, virtualization, rapl) of a node."""
-    answer = on_node(config, name, PROBE).stdout.strip()
+    try:
+        answer = on_node(config, name, PROBE).stdout.strip()
+    except subprocess.CalledProcessError as error:
+        reason = ((error.stderr or "").strip().splitlines() or [f"ssh exited with status {error.returncode}"])[-1]
+        raise RuntimeError(f"ssh failed: {reason}") from None
     words = answer.split()
     if len(words) != 5 or words[0] not in GOOS or words[1] not in GOARCH:
         raise RuntimeError(f"unsupported platform or unexpected probe answer: {answer!r}")
@@ -485,8 +489,8 @@ def prepare_routes(paths):
     most of its time on ssh handshakes."""
     from concurrent.futures import ThreadPoolExecutor
     grover = [ROOT / "bin/grover"]
-    stored = json.loads(run(*grover, "--json", "route", "list", stdout=subprocess.PIPE).stdout)
-    existing = {route["name"] for route in stored["routes"]}
+    stored = json.loads(run(*grover, "-f", "json", "route", "list", stdout=subprocess.PIPE).stdout)
+    existing = {route["name"] for route in stored}
 
     def one(name, a, via, b):
         notes = []
@@ -528,6 +532,8 @@ def main(argv=None):
                    help="a route to save and prepare (repeatable; may span inventories); "
                         "default: every pair within each inventory, named <a>-<b>")
     p.add_argument("--no-routes", action="store_true", help="save no routes (install and save profiles only)")
+    p.add_argument("--skip", action="append", default=[], metavar="NODE",
+                   help="leave this node out (repeatable), e.g. one that is down")
     p.add_argument("--no-install", action="store_true",
                    help="only save CLI profiles and prepare routes (groverd already installed)")
     args = p.parse_args(argv)
@@ -535,6 +541,12 @@ def main(argv=None):
         if args.no_routes and args.route:
             raise ValueError("--no-routes and --route contradict each other")
         inventories = [load_inventory(path) for path in args.inventory]
+        known = {name for inv in inventories for name in inv["nodes"]}
+        if unknown := sorted(set(args.skip) - known):
+            raise ValueError(f"--skip: not in the inventories: {', '.join(unknown)}")
+        for inv in inventories:
+            inv["nodes"] = {n: v for n, v in inv["nodes"].items() if n not in args.skip}
+        inventories = [inv for inv in inventories if inv["nodes"]]
         names = [name for inv in inventories for name in inv["nodes"]]
         if dupes := sorted({n for n in names if names.count(n) > 1}):
             raise ValueError(f"nodes named in more than one inventory: {', '.join(dupes)} (profiles are named after nodes)")

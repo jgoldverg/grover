@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -99,8 +100,6 @@ func Normalize(in *pb.Route) (*pb.Route, error) {
 		return nil, fmt.Errorf("%w: two nodes are required", ErrInvalid)
 	case r.A == r.B:
 		return nil, fmt.Errorf("%w: the two ends must be different nodes", ErrInvalid)
-	case r.Dialer != "" && r.Dialer != r.A && r.Dialer != r.B:
-		return nil, fmt.Errorf("%w: dialer must be one of the two ends", ErrInvalid)
 	}
 	var via []string
 	for _, hop := range r.Via {
@@ -116,6 +115,11 @@ func Normalize(in *pb.Route) (*pb.Route, error) {
 		via = append(via, hop)
 	}
 	r.Via = via
+	// The dialer opens the connections: an end (the other end and any relays
+	// listen), or a relay nobody can reach, which dials both ways (TCP).
+	if r.Dialer != "" && r.Dialer != r.A && r.Dialer != r.B && !slices.Contains(r.Via, r.Dialer) {
+		return nil, fmt.Errorf("%w: dialer must be one of the route's nodes (an end or a relay)", ErrInvalid)
+	}
 	return r, nil
 }
 

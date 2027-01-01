@@ -29,14 +29,16 @@ type job struct {
 	mu         sync.Mutex
 	cond       *sync.Cond
 	tuning     tuning.Tuning
+	retuned    chan struct{}   // closed and replaced whenever tuning changes
 	state      pb.RuntimeState // RUNNING until finish publishes the outcome
 	aborted    bool            // abort requested; no new files are scheduled
 	finalizing bool            // outcome decided, final log not yet written; still reported as RUNNING
 	err        string
 	finishedAt time.Time
 	files      []*fileRun
-	next       int // next file index to schedule
-	active     int
+	next       int        // next file index to schedule
+	active     int        // files started and not finished, = len(inflight)
+	inflight   []*fileRun // those files, oldest first
 	done       int
 	failed     int
 	rate       rateSample // job-level, updated by the sampler
@@ -49,6 +51,7 @@ type fileRun struct {
 	state   pb.RuntimeState
 	err     string
 	streams []*streamRun
+	paused  bool // set aside by a lower concurrency; its streams stop after their piece
 }
 
 type streamRun struct {
@@ -87,10 +90,68 @@ func newJob(id string, plans []FilePlan, t tuning.Tuning) *job {
 		files:     make([]*fileRun, len(plans)),
 	}
 	j.cond = sync.NewCond(&j.mu)
+	j.retuned = make(chan struct{})
 	for i, p := range plans {
 		j.files[i] = &fileRun{plan: p, state: pb.RuntimeState_RUNTIME_STATE_READY}
 	}
 	return j
+}
+
+// live is the job's tuning, how many streams file f should have now (0
+// while it is paused), and a channel closed at the job's next tuning change,
+// so running files can follow it.
+func (j *job) live(f *fileRun) (tuning.Tuning, int, <-chan struct{}) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if f.paused {
+		return j.tuning, 0, j.retuned
+	}
+	return j.tuning, int(max(j.tuning.Parallelism, 1)), j.retuned
+}
+
+// retune wakes every file to re-read its parallelism. The caller holds j.mu.
+func (j *job) retune() {
+	close(j.retuned)
+	j.retuned = make(chan struct{})
+}
+
+// paused counts files set aside. The caller holds j.mu.
+func (j *job) paused() int {
+	n := 0
+	for _, f := range j.inflight {
+		if f.paused {
+			n++
+		}
+	}
+	return n
+}
+
+// pausable says whether this job's files can stop and resume mid-file: over
+// the network a file is sent as pieces any stream can take. Local copies
+// have no streams.
+func (j *job) pausable() bool {
+	return j.target != nil
+}
+
+// rebalance keeps the oldest `concurrency` started files sending and pauses
+// the rest, so lowering concurrency sets files aside instead of cancelling
+// them, and a freed slot resumes a paused file before a new one starts. The
+// caller holds j.mu; it reports whether any file changed.
+func (j *job) rebalance() bool {
+	if !j.pausable() {
+		return false
+	}
+	slots, changed := int(max(j.tuning.Concurrency, 1)), false
+	for i, f := range j.inflight {
+		if pause := i >= slots; f.paused != pause {
+			f.paused, changed = pause, true
+			f.state = pb.RuntimeState_RUNTIME_STATE_RUNNING
+			if pause {
+				f.state = pb.RuntimeState_RUNTIME_STATE_PAUSED
+			}
+		}
+	}
+	return changed
 }
 
 // fileProgress implements Progress for one file of a job.
@@ -176,6 +237,7 @@ func (j *job) render(view pb.FileView, final bool) *pb.Job {
 		FilesDone:          uint32(j.done),
 		FilesFailed:        uint32(j.failed),
 		FilesActive:        uint32(j.active),
+		FilesPaused:        uint32(j.paused()),
 		NetworkBytes:       c.BytesSent + c.BytesRetransmit,
 		DiskReadBytes:      c.DiskRead,
 		DiskWriteBytes:     c.DiskWrite,
@@ -243,7 +305,8 @@ func includeFile(view pb.FileView, state pb.RuntimeState) bool {
 	case pb.FileView_FILE_VIEW_ALL:
 		return true
 	case pb.FileView_FILE_VIEW_ACTIVE:
-		return state == pb.RuntimeState_RUNTIME_STATE_RUNNING || state == pb.RuntimeState_RUNTIME_STATE_FAILED
+		return state == pb.RuntimeState_RUNTIME_STATE_RUNNING || state == pb.RuntimeState_RUNTIME_STATE_PAUSED ||
+			state == pb.RuntimeState_RUNTIME_STATE_FAILED
 	default:
 		return false
 	}

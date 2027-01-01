@@ -183,7 +183,7 @@ func TestCLIEndToEnd(t *testing.T) {
 
 	// Direct transfer between two nodes (temporary session).
 	out := env.must("transfer", "src:"+srcDir+"/a.bin", "dst:"+dstDir+"/direct/")
-	if !strings.Contains(out, "state") || !strings.Contains(out, "done") {
+	if !strings.Contains(out, "  done  ") || !strings.Contains(out, "src -> dst") {
 		t.Fatalf("direct transfer output:\n%s", out)
 	}
 	if b, err := os.ReadFile(filepath.Join(dstDir, "direct", "a.bin")); err != nil || len(b) != 100_000 {
@@ -220,8 +220,8 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatalf("prepare should fill in the missing sessions, got %d", n)
 	}
 	overview := env.must("route", "status")
-	if !strings.Contains(overview, "via 127.0.0.1:") || !strings.Contains(overview, " -> 127.0.0.1:") {
-		t.Fatalf("route status should show each session's data path:\n%s", overview)
+	if !strings.Contains(overview, "via relay") || strings.Contains(overview, "127.0.0.1") {
+		t.Fatalf("route status should name the relays, not addresses (those are in route status <route>):\n%s", overview)
 	}
 	status := env.must("route", "status", "via-relay")
 	if !strings.Contains(status, "relay forwards 127.0.0.1:") || !strings.Contains(status, "dst -> src") {
@@ -244,8 +244,8 @@ func TestCLIEndToEnd(t *testing.T) {
 
 	// Jobs and history cover both ends of a route.
 	jobs := env.must("job", "list", "--route", "via-relay")
-	if strings.Count(jobs, "source") < 3 {
-		t.Fatalf("job list should include jobs sent from both ends:\n%s", jobs)
+	if !strings.Contains(jobs, "src -> dst") || !strings.Contains(jobs, "dst -> src") || strings.Count(jobs, "\n") < 4 {
+		t.Fatalf("job list should include jobs sent from both ends, one row each:\n%s", jobs)
 	}
 	env.must("transfer", "--route", "via-relay", "--job-id", "from-dst", "dst:synthetic://10/z", "src:"+dstDir+"/z")
 	if out := env.must("job", "get", "from-dst", "--route", "via-relay"); !strings.Contains(out, "source") {
@@ -304,8 +304,9 @@ func TestScheduleRunAndResults(t *testing.T) {
 	at := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(time.RFC3339Nano) }
 	csv := filepath.Join(t.TempDir(), "plan.csv")
 	body := "job_id,forecast_id,route,source_node,destination_node,allocated_bytes,flow_count,start_time_utc,carbon_emissions\n" +
-		"1,0,src_dst,src,dst,200000,2," + at(1500*time.Millisecond) + ",0.5\n" +
-		"2,0,src_relay_dst,src,dst,300000,1," + at(1700*time.Millisecond) + ",0.7\n"
+		"1,0,src_dst,src,dst,300000000,2," + at(1500*time.Millisecond) + ",0.5\n" +
+		"3,0,src_dst,src,dst,300000000,2," + at(1500*time.Millisecond) + ",0.6\n" + // same route, same time: runs alongside
+		"2,0,src_relay_dst,src,dst,300000,1," + at(2500*time.Millisecond) + ",0.7\n"
 	if err := os.WriteFile(csv, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -317,19 +318,30 @@ func TestScheduleRunAndResults(t *testing.T) {
 		t.Fatal("a dry run must not create the run directory")
 	}
 	out := env.must("schedule", "run", csv, "--run-dir", run)
-	if strings.Count(out, " done in ") != 2 {
+	if strings.Count(out, " done in ") != 3 {
 		t.Fatalf("run:\n%s", out)
 	}
 	// Running it again resumes: nothing left to do, nothing repeated.
-	if out := env.must("schedule", "run", csv, "--run-dir", run); !strings.Contains(out, "2 of 2 rows already recorded") || strings.Contains(out, " done in ") {
+	if out := env.must("schedule", "run", csv, "--run-dir", run); !strings.Contains(out, "3 of 3 rows already recorded") || strings.Contains(out, " done in ") {
 		t.Fatalf("resume:\n%s", out)
 	}
 	results, err := readScheduleResults(run)
-	if err != nil || len(results) != 2 {
+	if err != nil || len(results) != 3 {
 		t.Fatalf("results.jsonl: %v %v", results, err)
 	}
-	if results[1].Relays[0] != "relay" || results[0].ActualStart.Before(results[0].PlannedStart.Add(-time.Second)) {
-		t.Fatalf("results %+v", results)
+	byKey := map[string]scheduleResult{}
+	for _, r := range results {
+		byKey[r.Key] = r
+	}
+	one, three := byKey["1.0"], byKey["3.0"]
+	if one.SessionID == three.SessionID {
+		t.Fatal("rows at the same time on one route should each get their own session")
+	}
+	if !one.ActualStart.Before(three.ActualEnd) || !three.ActualStart.Before(one.ActualEnd) {
+		t.Fatalf("rows 1 and 3 should have run at the same time: %v-%v and %v-%v", one.ActualStart, one.ActualEnd, three.ActualStart, three.ActualEnd)
+	}
+	if byKey["2.0"].Relays[0] != "relay" {
+		t.Fatalf("relay row %+v", byKey["2.0"])
 	}
 
 	out = env.must("schedule", "results", run, "--baseline", "200ms", "--tail", "100ms")
@@ -341,16 +353,25 @@ func TestScheduleRunAndResults(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(table)), "\n")
-	if len(lines) != 3 {
+	if len(lines) != 4 {
 		t.Fatalf("results.csv:\n%s", table)
+	}
+	if !strings.Contains(lines[0], "overlapping_rows") || !strings.Contains(string(table), "3.0") {
+		t.Fatalf("overlap not reported:\n%s", table)
 	}
 	for _, col := range []string{"source_total_j", "relay_delta_j", "destination_baseline_w", "planned_carbon_emissions"} {
 		if !strings.Contains(lines[0], col) {
 			t.Fatalf("results.csv header lacks %s:\n%s", col, lines[0])
 		}
 	}
-	if !strings.Contains(lines[2], "relay") || !strings.Contains(lines[2], "0.7") {
-		t.Fatalf("relay row:\n%s", lines[2])
+	relayRow := ""
+	for _, l := range lines[1:] {
+		if strings.HasPrefix(l, "2.0,") {
+			relayRow = l
+		}
+	}
+	if !strings.Contains(relayRow, "relay") || !strings.Contains(relayRow, "0.7") {
+		t.Fatalf("relay row:\n%s", table)
 	}
 	if _, err := os.Stat(filepath.Join(run, "power", "relay.csv")); err != nil {
 		t.Fatal("the relay's power samples should be saved too")
@@ -410,9 +431,12 @@ func TestNodeCommands(t *testing.T) {
 	if strings.Count(out, " up ") != 2 || !strings.Contains(out, "down") {
 		t.Fatalf("node status:\n%s", out)
 	}
-	out = env.must("--json", "node", "status", "a")
+	out = env.must("-f", "json", "node", "status", "a")
 	if !strings.Contains(out, `"up": true`) || !strings.Contains(out, `"hostname"`) {
-		t.Fatalf("node status --json:\n%s", out)
+		t.Fatalf("node status -f json:\n%s", out)
+	}
+	if out := env.must("node", "status", "a", "b", "-f", "{{.name}} {{.up}}"); out != "a true\nb true\n" {
+		t.Fatalf("node status -f template: %q", out)
 	}
 
 	out = env.must("node", "info", "a")
@@ -534,13 +558,13 @@ func TestEnergyWatch(t *testing.T) {
 	env.must("profile", "set", "metal", "--server", withRAPL.nodes[0], "--insecure-control")
 	env.must("profile", "set", "mac", "--server", without.nodes[0], "--insecure-control")
 
-	out := env.must("--json", "energy", "watch", "metal", "mac", "--interval", "200ms", "--samples", "2")
+	out := env.must("-f", "json", "energy", "watch", "metal", "mac", "--interval", "200ms", "--samples", "2")
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	samples := 0
 	for _, l := range lines {
 		if strings.HasPrefix(l, "{") {
 			samples++
-			if !strings.Contains(l, `"node":"metal"`) || !strings.Contains(l, `"total_watts"`) || !strings.Contains(l, `"pkg"`) {
+			if !strings.Contains(l, `"node":"metal"`) || !strings.Contains(l, `"totalWatts"`) || !strings.Contains(l, `"pkg"`) {
 				t.Fatalf("sample line: %s", l)
 			}
 		}
@@ -550,5 +574,55 @@ func TestEnergyWatch(t *testing.T) {
 	}
 	if !strings.Contains(out, "mac: energy monitoring is off") {
 		t.Fatalf("a node without RAPL should say so:\n%s", out)
+	}
+}
+
+// The transfer summary reads top down: the job, its progress and tuning,
+// then each node on the path in order with its energy for the job.
+func TestTransferSummary(t *testing.T) {
+	root := t.TempDir()
+	pkg := filepath.Join(root, "intel-rapl:0")
+	_ = os.MkdirAll(pkg, 0o755)
+	for f, v := range map[string]string{"name": "package-0", "energy_uj": "1000", "max_energy_range_uj": "262143328850"} {
+		if err := os.WriteFile(filepath.Join(pkg, f), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	monitor, err := energy.NewRAPLMonitor(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := startNodesWith(t, 3, monitor)
+	env.must("profile", "set", "src", "--server", env.nodes[0], "--insecure-control")
+	env.must("profile", "set", "relay", "--server", env.nodes[1], "--insecure-control")
+	env.must("profile", "set", "dst", "--server", env.nodes[2], "--insecure-control")
+	env.must("route", "put", "r", "--between", "src,dst", "--via", "relay")
+	time.Sleep(300 * time.Millisecond) // some energy log before the job
+	out := env.must("transfer", "--route", "r", "--job-id", "sum-1", "-c", "2", "-P", "3", "src:synthetic://50000000/x.bin", "dst:discard://")
+	t.Log("\n" + out)
+	order := []string{"sum-1  done  tcp  src -> relay -> dst  (route r)", "progress", "tuning", "concurrency 2, parallelism 3",
+		"src (source)", "energy", "relay (relay)", "energy", "dst (destination)", "energy"}
+	at := 0
+	for _, want := range order {
+		i := strings.Index(out[at:], want)
+		if i < 0 {
+			t.Fatalf("summary is missing %q after byte %d:\n%s", want, at, out)
+		}
+		at += i + len(want)
+	}
+	if strings.Contains(out, "n/a") {
+		t.Fatalf("every node has an energy monitor:\n%s", out)
+	}
+	js := env.must("-f", "json", "job", "get", "sum-1")
+	if !strings.HasPrefix(js, "[") || !strings.Contains(js, `"energy"`) || !strings.Contains(js, `"relay"`) || !strings.Contains(js, `"destination"`) {
+		t.Fatalf("job get -f json:\n%s", js)
+	}
+	// Several ids at once, found on whichever node has them, for scripts.
+	env.must("transfer", "--route", "r", "--job-id", "sum-2", "src:synthetic://1000/y.bin", "dst:discard://")
+	if out := env.must("job", "get", "sum-1", "sum-2", "-f", "{{.source.jobId}} {{.source.state}}"); out != "sum-1 RUNTIME_STATE_DONE\nsum-2 RUNTIME_STATE_DONE\n" {
+		t.Fatalf("job get -f template: %q", out)
+	}
+	if out, err := env.run("job", "cancel", "sum-1", "nope"); err == nil || !strings.Contains(err.Error(), "nope") || !strings.Contains(out, "sum-1") {
+		t.Fatalf("cancel reports each id, and fails for the unknown one: %v\n%s", err, out)
 	}
 }

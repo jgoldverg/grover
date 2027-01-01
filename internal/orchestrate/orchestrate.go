@@ -32,7 +32,10 @@ type Spec struct {
 	Via         []string // ordered source -> destination
 	Protocol    pb.DataProtocol
 	ConnectFrom pb.ConnectionOrigin
-	Connections uint32 // connect_from=destination: connections the destination keeps open
+	// ConnectFrom RELAY: the relay (one of Via) that opens the connections to
+	// both sides.
+	DialerRelay string
+	Connections uint32 // connect_from=destination or relay: connections the dialer keeps open
 	// Punch opens the path with NAT traversal even when a direct address
 	// works (UDP, no relays). Without it, NAT traversal is the fallback when no
 	// direct address does.
@@ -60,6 +63,13 @@ func RouteSpec(r *pb.Route, source, destination string, protocol pb.DataProtocol
 	// a check-in with the last relay).
 	if r.GetDialer() == destination && protocol == pb.DataProtocol_DATA_PROTOCOL_TCP {
 		spec.ConnectFrom = pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION
+	}
+	// A relay nobody can reach opens both connections; the ends listen.
+	if slices.Contains(spec.Via, r.GetDialer()) {
+		if protocol != pb.DataProtocol_DATA_PROTOCOL_TCP {
+			return Spec{}, fmt.Errorf("route %s: its dialer, relay %s, opens connections over tcp only; use --protocol tcp", r.GetName(), r.GetDialer())
+		}
+		spec.ConnectFrom, spec.DialerRelay = pb.ConnectionOrigin_CONNECTION_ORIGIN_RELAY, r.GetDialer()
 	}
 	return spec, nil
 }
@@ -107,7 +117,12 @@ func Prepare(ctx context.Context, pool *client.Pool, spec Spec) (_ *pb.RouteSess
 		"destination", dst.Node.Addr, "relays", len(spec.Via), "protocol", spec.Protocol.String(), "connect_from", spec.ConnectFrom.String())
 
 	base := &pb.PrepareEndpointRequest{SessionId: sess.SessionId, RouteId: spec.RouteID, Protocol: spec.Protocol, ConnectFrom: spec.ConnectFrom}
-	if spec.ConnectFrom == pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION {
+	switch spec.ConnectFrom {
+	case pb.ConnectionOrigin_CONNECTION_ORIGIN_RELAY:
+		if err = prepareRelayDials(ctx, pool, spec, sess, src, dst, base); err != nil {
+			return nil, err
+		}
+	case pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION:
 		// The destination dials toward the source: source listener first, then
 		// forwards from the source side outward, then the destination dialer.
 		req := cloneReq(base)
@@ -142,7 +157,7 @@ func Prepare(ctx context.Context, pool *client.Pool, spec Spec) (_ *pb.RouteSess
 		if sess.Destination, err = dst.Transfers.PrepareEndpoint(ctx, req); err != nil {
 			return nil, fmt.Errorf("prepare destination endpoint on %s: %w", dst.Node.Name, err)
 		}
-	} else {
+	default:
 		// The source dials toward the destination: destination listener
 		// first, then forwards from the destination side back to the source.
 		req := cloneReq(base)
@@ -205,6 +220,90 @@ func Prepare(ctx context.Context, pool *client.Pool, spec Spec) (_ *pb.RouteSess
 	}
 	slog.Info("session ready", "session_id", created.SessionId)
 	return created, nil
+}
+
+// prepareRelayDials builds a TCP path where relay k = spec.DialerRelay opens
+// the connections (docs/architecture.md, "A relay that dials"):
+//
+//   - the destination listens, and relays after k forward toward it as on
+//     any path the source opens;
+//   - the source listens, and relays before k forward toward it as on a path
+//     the destination opens;
+//   - relay k dials both sides, authenticates to each with the token of the
+//     endpoint there, and joins the pairs.
+//
+// Neither end needs to be reachable from k's other side, and nothing needs
+// to reach k.
+func prepareRelayDials(ctx context.Context, pool *client.Pool, spec Spec, sess *pb.RouteSession, src, dst *client.Conn, base *pb.PrepareEndpointRequest) error {
+	if spec.Protocol != pb.DataProtocol_DATA_PROTOCOL_TCP {
+		return errors.New("a relay opens connections over tcp only")
+	}
+	k := slices.Index(spec.Via, spec.DialerRelay)
+	if k < 0 {
+		return fmt.Errorf("dialer %s is not a relay of this path", spec.DialerRelay)
+	}
+	var err error
+	hops := make([]*pb.Hop, len(spec.Via))
+	// The destination side, built from the destination back to relay k.
+	req := cloneReq(base)
+	req.Role, req.ConnectFrom = pb.EndpointRole_ENDPOINT_ROLE_DESTINATION, pb.ConnectionOrigin_CONNECTION_ORIGIN_SOURCE
+	if sess.Destination, err = dst.Transfers.PrepareEndpoint(ctx, req); err != nil {
+		return fmt.Errorf("prepare destination endpoint on %s: %w", dst.Node.Name, err)
+	}
+	toDst, dstListener := sess.Destination.GetData(), dst
+	for i := len(spec.Via) - 1; i > k; i-- {
+		hop, relay, err := createForward(ctx, pool, spec, sess.SessionId, i, dstListener, toDst, "")
+		if err != nil {
+			return err
+		}
+		hops[i] = hop
+		sess.Hops = append(sess.Hops, hop) // registered at once, for cleanup
+		toDst, dstListener = hop.Ingress, relay
+	}
+	// The source side, built from the source out to relay k.
+	req = cloneReq(base)
+	req.Role, req.ConnectFrom = pb.EndpointRole_ENDPOINT_ROLE_SOURCE, pb.ConnectionOrigin_CONNECTION_ORIGIN_DESTINATION
+	if sess.Source, err = src.Transfers.PrepareEndpoint(ctx, req); err != nil {
+		return fmt.Errorf("prepare source endpoint on %s: %w", src.Node.Name, err)
+	}
+	toSrc, srcListener := sess.Source.GetData(), src
+	for i := 0; i < k; i++ {
+		hop, relay, err := createForward(ctx, pool, spec, sess.SessionId, i, srcListener, toSrc, "")
+		if err != nil {
+			return err
+		}
+		hops[i] = hop
+		sess.Hops = append(sess.Hops, hop)
+		toSrc, srcListener = hop.Ingress, relay
+	}
+	// Relay k dials both ways.
+	dialer, err := pool.Get(ctx, spec.Via[k])
+	if err != nil {
+		return err
+	}
+	if toSrc, err = reachable(ctx, dialer, srcListener, pb.DataProtocol_DATA_PROTOCOL_TCP, toSrc); err != nil {
+		return fmt.Errorf("relay %s cannot reach %s: %w", dialer.Node.Name, srcListener.Node.Name, err)
+	}
+	if toDst, err = reachable(ctx, dialer, dstListener, pb.DataProtocol_DATA_PROTOCOL_TCP, toDst); err != nil {
+		return fmt.Errorf("relay %s cannot reach %s: %w", dialer.Node.Name, dstListener.Node.Name, err)
+	}
+	fw, err := dialer.Relays.CreateForward(ctx, &pb.CreateForwardRequest{
+		RouteId: spec.RouteID, SessionId: sess.SessionId, HopIndex: uint32(k + 1), Protocol: pb.DataProtocol_DATA_PROTOCOL_TCP,
+		DialSource: toSrc, SourceToken: sess.Source.GetToken(), Egress: toDst, EgressToken: sess.Destination.GetToken(),
+		Connections: spec.Connections,
+	})
+	if err != nil {
+		return fmt.Errorf("create forward on relay %s: %w", dialer.Node.Name, err)
+	}
+	hops[k] = &pb.Hop{Index: uint32(k + 1), Control: dialer.Node.Addr, ForwardId: fw.ForwardId, Ingress: toSrc, Egress: toDst, Method: "dials-both"}
+	sess.Hops = append(sess.Hops, hops[k])
+	if k == 0 {
+		sess.Source.Data = toSrc
+	} else {
+		hops[k-1].Ingress = toSrc
+	}
+	sess.Hops = hops
+	return nil
 }
 
 // punch opens a NAT-traversed path from src to dst's UDP endpoint

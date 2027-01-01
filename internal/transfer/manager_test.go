@@ -13,10 +13,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jgoldverg/grover/internal/dataport"
+	"github.com/jgoldverg/grover/internal/metrics"
 	"github.com/jgoldverg/grover/internal/pb"
 	"github.com/jgoldverg/grover/internal/tuning"
 	"github.com/jgoldverg/grover/internal/udpdataplane"
@@ -347,12 +349,6 @@ func TestPlanAndPaths(t *testing.T) {
 	if p, err := DestinationPath("/dst", "a/b.bin"); err != nil || p != filepath.FromSlash("/dst/a/b.bin") {
 		t.Fatalf("got %s %v", p, err)
 	}
-	if r := splitRanges(10, 3); len(r) != 3 || r[0].length != 4 || r[2].offset != 7 {
-		t.Fatalf("ranges %+v", r)
-	}
-	if r := splitRanges(2, 8); len(r) != 2 {
-		t.Fatalf("ranges %+v", r)
-	}
 }
 
 func TestMetricsFromBothEnds(t *testing.T) {
@@ -447,11 +443,11 @@ func TestFinishedFileReleasesQueueKeepsDrops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	q := &udpSession{streams: map[uint32]chan udpPacket{1: make(chan udpPacket, 4), 2: make(chan udpPacket, 4)}}
+	q := newUDPSession([]uint32{1, 2})
 	q.dropped.Store(7)
 	h.setQueue(q, conn)
-	if m := h.j.snapshot(pb.FileView_FILE_VIEW_NONE).Receive; m.QueueCapacity != 8 {
-		t.Errorf("running: queue capacity %d, want both streams' 8", m.QueueCapacity)
+	if m := h.j.snapshot(pb.FileView_FILE_VIEW_NONE).Receive; m.QueueCapacity != 2*udpStreamQueue {
+		t.Errorf("running: queue capacity %d, want both streams' %d", m.QueueCapacity, 2*udpStreamQueue)
 	}
 	h.Done(nil)
 	if h.s.queue != nil {
@@ -476,7 +472,7 @@ func TestRepeatedStartWaitsUntilTheFileIsReady(t *testing.T) {
 	conn, sender := listen(), listen()
 	token := wire.NewToken()
 	e := newUDPEndpoint(context.Background(), []*net.UDPConn{conn}, token, newReceiver("", nil), tuning.Defaults())
-	sess := &udpSession{streams: map[uint32]chan udpPacket{1: make(chan udpPacket, 1)}}
+	sess := newUDPSession([]uint32{1})
 	e.sessions[7] = sess
 	start := wire.UDPStartPacket{SessionKey: 7, Token: token, FileSize: 10, StreamIDs: []uint32{1}}
 	reply := func() (byte, bool) {
@@ -630,39 +626,327 @@ func TestUDPStreamsShareChunks(t *testing.T) {
 	}
 }
 
-func TestChunkList(t *testing.T) {
-	for _, tc := range []struct {
-		size           uint64
-		streams, count int
-		chunk          int64
-	}{
-		{size: 0, streams: 4, count: 0, chunk: minChunk},
-		{size: 300_000, streams: 4, count: 1, chunk: minChunk},   // small: one chunk, so one stream
-		{size: 16 << 20, streams: 4, count: 16, chunk: minChunk}, // 16 MiB/16 = 1 MiB
-		{size: 4 << 30, streams: 16, count: 64, chunk: maxChunk}, // capped at 64 MiB
-		{size: 1 << 30, streams: 16, count: 64, chunk: 16 << 20}, // a quarter of each share
-	} {
-		c, err := newChunkList(FilePlan{SourcePath: SyntheticSource(tc.size, "x"), Size: tc.size}, tc.streams)
+// A stopped UDP piece gives its unread bytes back: they are sent by another
+// stream, and the bytes read stay with the stopped stream.
+func TestUDPPieceGivesBackUnreadBytes(t *testing.T) {
+	f := &udpFile{src: zeroSource{}, pieces: &pieceList{size: 10 << 20}, t: &FileTask{Counters: new(metrics.Counters)}}
+	var stop atomic.Bool
+	sp := &streamPieces{f: f, stop: &stop}
+	f.t.Tuning = tuning.Tuning{Parallelism: 1, PieceSizeBytes: 4 << 20}
+	off, r, err := sp.Next()
+	if err != nil || off != 0 {
+		t.Fatalf("first piece at %d: %v", off, err)
+	}
+	buf := make([]byte, 1<<20)
+	if n, err := r.Read(buf); n != 1<<20 || err != nil {
+		t.Fatalf("read %d: %v", n, err)
+	}
+	stop.Store(true)
+	if n, err := r.Read(buf); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("after stop: read %d, %v", n, err)
+	}
+	if _, _, err := sp.Next(); !errors.Is(err, io.EOF) {
+		t.Fatalf("a stopped stream took another piece: %v", err)
+	}
+	other := &streamPieces{f: f, stop: new(atomic.Bool)}
+	off, _, err = other.Next()
+	if err != nil || off != 1<<20 {
+		t.Fatalf("the next stream starts at %d (%v), want the first unsent byte %d", off, err, 1<<20)
+	}
+	if left := f.pieces.left(); left != 6<<20 { // all but the first 4 MiB piece
+		t.Fatalf("%d bytes left to hand out", left)
+	}
+}
+
+// A TCP file in flight follows the job's parallelism: raising it adds
+// streams at once, lowering it lets streams stop after their current piece.
+func TestTCPFileFollowsParallelism(t *testing.T) {
+	j := newJob("tune", []FilePlan{{RelativePath: "big.bin", Size: 1 << 40}}, tuning.Tuning{Parallelism: 2})
+	task := &FileTask{JobID: "tune", Plan: j.files[0].plan, Progress: fileProgress{j, j.files[0]},
+		live: func() (tuning.Tuning, int, <-chan struct{}) { return j.live(j.files[0]) }}
+
+	var mu sync.Mutex
+	sending, most := 0, 0
+	release := make(chan struct{})
+	send := func(ctx context.Context, _ *FileTask, _ uint32, _ StreamProgress, _ byteRange) error {
+		mu.Lock()
+		sending++
+		mu.Unlock()
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		mu.Lock()
+		sending--
+		mu.Unlock()
+		return ctx.Err()
+	}
+	streams := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		most = max(most, sending)
+		return sending
+	}
+	waitFor := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for streams() != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d streams sending, want %d", streams(), want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	tune := func(p uint32) {
+		j.mu.Lock()
+		j.tuning.Parallelism = p
+		close(j.retuned)
+		j.retuned = make(chan struct{})
+		j.mu.Unlock()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runPieces(ctx, task, send) }()
+
+	waitFor(2)
+	tune(6)
+	waitFor(6) // added while the first two are still mid-piece
+	tune(3)
+	// Nobody is interrupted: all six finish their pieces, then three stop.
+	for i := 0; i < 6; i++ {
+		release <- struct{}{}
+	}
+	waitFor(3)
+	time.Sleep(20 * time.Millisecond)
+	if n := streams(); n != 3 || most != 6 {
+		t.Fatalf("%d streams after lowering to 3 (most %d)", n, most)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("runPieces: %v", err)
+	}
+}
+
+func TestPieceListCoversTheFileOnce(t *testing.T) {
+	for _, size := range []int64{1, tcpMinPiece - 1, tcpMinPiece*3 + 7, 10 * tcpMaxPiece} {
+		l := &pieceList{size: size}
+		covered := make(map[int64]int64) // offset -> length
+		var total int64
+		for streams := 1; ; streams = streams%9 + 1 { // parallelism changing as it goes
+			r, ok := l.take(pieceSize(tuning.Tuning{}, l.left(), streams, tcpMinPiece, tcpMaxPiece))
+			if !ok {
+				break
+			}
+			if r.length <= 0 || r.length > tcpMaxPiece {
+				t.Fatalf("size %d: piece %+v", size, r)
+			}
+			if streams == 3 && r.length > 2 { // a stopped stream gives back its unsent tail
+				keep := r.length / 2
+				l.giveBack(byteRange{r.offset + keep, r.length - keep})
+				r.length = keep
+			}
+			covered[r.offset] = r.length
+			total += r.length
+		}
+		if total != size {
+			t.Fatalf("size %d: pieces cover %d", size, total)
+		}
+		var at int64
+		for range covered {
+			n, ok := covered[at]
+			if !ok {
+				t.Fatalf("size %d: no piece starts at %d", size, at)
+			}
+			at += n
+		}
+	}
+}
+
+func TestPieceSizeSetting(t *testing.T) {
+	if n := pieceSize(tuning.Tuning{PieceSizeBytes: 16 << 20}, 1<<40, 8, tcpMinPiece, tcpMaxPiece); n != 16<<20 {
+		t.Fatalf("set piece size: %d", n)
+	}
+	if n := pieceSize(tuning.Tuning{}, 1<<40, 8, tcpMinPiece, tcpMaxPiece); n != tcpMaxPiece {
+		t.Fatalf("automatic, lots left: %d", n)
+	}
+	if n := pieceSize(tuning.Tuning{}, 8<<20, 8, tcpMinPiece, tcpMaxPiece); n != tcpMinPiece {
+		t.Fatalf("automatic, little left: %d", n)
+	}
+}
+
+// Lowering concurrency pauses the newest TCP files instead of cancelling
+// them: their streams finish the piece they are on and stop, and the file
+// resumes where it stopped when a slot frees.
+func TestLowerConcurrencyPausesNewestFile(t *testing.T) {
+	plans := []FilePlan{{RelativePath: "a", Size: 1 << 40}, {RelativePath: "b", Size: 1 << 40}}
+	j := newJob("pause", plans, tuning.Tuning{Concurrency: 2, Parallelism: 2})
+	j.target = &target{protocol: pb.DataProtocol_DATA_PROTOCOL_TCP}
+	a, b := j.files[0], j.files[1]
+	j.inflight, j.active = []*fileRun{a, b}, 2
+
+	var mu sync.Mutex
+	sending := map[string]int{}
+	var offsets []int64
+	release := map[string]chan struct{}{"a": make(chan struct{}), "b": make(chan struct{})}
+	send := func(ctx context.Context, task *FileTask, _ uint32, _ StreamProgress, r byteRange) error {
+		name := task.Plan.RelativePath
+		mu.Lock()
+		sending[name]++
+		if name == "b" {
+			offsets = append(offsets, r.offset)
+		}
+		mu.Unlock()
+		defer func() { mu.Lock(); sending[name]--; mu.Unlock() }()
+		select {
+		case <-release[name]:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	count := func(name string) int { mu.Lock(); defer mu.Unlock(); return sending[name] }
+	waitFor := func(name string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for count(name) != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("file %s: %d streams sending, want %d", name, count(name), want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	run := func(f *fileRun) {
+		task := &FileTask{JobID: "pause", Plan: f.plan, Progress: fileProgress{j, f},
+			live: func() (tuning.Tuning, int, <-chan struct{}) { return j.live(f) }}
+		go func() { _ = runPieces(ctx(t), task, send) }()
+	}
+	run(a)
+	run(b)
+	waitFor("a", 2)
+	waitFor("b", 2)
+
+	j.mu.Lock()
+	j.tuning.Concurrency = 1
+	j.rebalance()
+	j.retune()
+	j.mu.Unlock()
+	if b.state != pb.RuntimeState_RUNTIME_STATE_PAUSED || a.paused {
+		t.Fatalf("a paused=%v, b state %s", a.paused, b.state)
+	}
+	release["b"] <- struct{}{}
+	release["b"] <- struct{}{}
+	waitFor("b", 0) // both streams finished their piece, neither took another
+	time.Sleep(20 * time.Millisecond)
+	if count("b") != 0 || count("a") != 2 {
+		t.Fatalf("a %d b %d streams while b is paused", count("a"), count("b"))
+	}
+
+	j.mu.Lock() // a finishes: b takes its slot
+	j.inflight = j.inflight[1:]
+	j.rebalance()
+	j.retune()
+	j.mu.Unlock()
+	waitFor("b", 2)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(offsets) != 4 || offsets[2] <= max(offsets[0], offsets[1]) {
+		t.Fatalf("b's pieces %v: resuming should continue after the ones already sent", offsets)
+	}
+}
+
+func ctx(t *testing.T) context.Context {
+	c, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return c
+}
+
+// UDP files follow live tuning end to end: more streams join mid-file (the
+// receiver creates them on their first packet), lowering concurrency pauses
+// a file (its streams drain and give back their unsent bytes) and raising
+// it resumes the file on new stream ids, and every byte arrives once.
+func TestUDPLiveTuning(t *testing.T) {
+	src, dst, _ := pairOverNetwork(t, pb.DataProtocol_DATA_PROTOCOL_UDP)
+	srcDir, dstDir := t.TempDir(), t.TempDir()
+	size := 48 << 20
+	data := make([]byte, size)
+	_, _ = rand.Read(data)
+	for _, name := range []string{"a.bin", "b.bin"} {
+		if err := os.WriteFile(filepath.Join(srcDir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A small window and pieces keep the files in flight long enough to tune.
+	_, err := src.StartJob(context.Background(), &pb.StartJobRequest{
+		JobId: "live", SessionId: "s1", Destination: dstDir, Sources: []string{srcDir},
+		Tuning: &pb.Tuning{Concurrency: 2, Parallelism: 1, UdpWindowPackets: 16, PieceSizeBytes: 1 << 20, UdpMtu: 1400},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	streams := func() (running int, ids map[uint32]bool, paused int) {
+		j, err := src.GetJob("live", pb.FileView_FILE_VIEW_ALL)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if c.chunk != tc.chunk || c.count() != tc.count {
-			t.Errorf("%d bytes, %d streams: %d chunks of %d, want %d of %d", tc.size, tc.streams, c.count(), c.chunk, tc.count, tc.chunk)
-		}
-		var total int64
-		for {
-			off, r, err := c.Next()
-			if err != nil {
-				break
+		ids = map[uint32]bool{}
+		for _, f := range j.GetFiles() {
+			if f.GetState() == pb.RuntimeState_RUNTIME_STATE_PAUSED {
+				paused++
 			}
-			if int64(off) != total {
-				t.Fatalf("chunk at %d, want %d", off, total)
+			for _, s := range f.GetStreams() {
+				ids[s.GetStreamId()] = true
+				if s.GetState() == pb.RuntimeState_RUNTIME_STATE_RUNNING {
+					running++
+				}
 			}
-			n, _ := io.Copy(io.Discard, r)
-			total += n
 		}
-		if total != int64(tc.size) {
-			t.Errorf("chunks cover %d of %d bytes", total, tc.size)
+		return running, ids, paused
+	}
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				r, ids, p := streams()
+				t.Fatalf("%s: %d streams running, ids %v, %d paused", what, r, ids, p)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
+	}
+	until("two files sending", func() bool { r, _, _ := streams(); return r == 2 })
+	if _, err := src.TuneJob("live", tuning.Tuning{Parallelism: 4}); err != nil {
+		t.Fatal(err)
+	}
+	until("streams joined mid-file", func() bool { r, _, _ := streams(); return r == 8 })
+	if _, err := src.TuneJob("live", tuning.Tuning{Concurrency: 1}); err != nil {
+		t.Fatal(err)
+	}
+	until("one file paused and drained", func() bool { r, _, p := streams(); return p == 1 && r == 4 })
+	if _, err := src.TuneJob("live", tuning.Tuning{Concurrency: 2}); err != nil {
+		t.Fatal(err)
+	}
+	final := waitJob(t, src, "live")
+	if final.GetState() != pb.RuntimeState_RUNTIME_STATE_DONE {
+		t.Fatalf("job ended %s: %s", final.GetState(), final.GetError())
+	}
+	for _, name := range []string{"a.bin", "b.bin"} {
+		sameFile(t, filepath.Join(srcDir, name), filepath.Join(dstDir, name))
+	}
+	resumed := false // the paused file came back on ids it had not used
+	all, err := src.GetJob("live", pb.FileView_FILE_VIEW_ALL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range all.GetFiles() {
+		for _, s := range f.GetStreams() {
+			resumed = resumed || s.GetStreamId() > 4
+		}
+	}
+	if !resumed {
+		t.Error("no stream id above 4: the paused file did not resume on new ids")
+	}
+	if recv, err := dst.GetJob("live", pb.FileView_FILE_VIEW_NONE); err != nil || recv.GetBytesDone() != uint64(2*size) {
+		t.Fatalf("receiver counted %d bytes, want %d: %v", recv.GetBytesDone(), 2*size, err)
 	}
 }

@@ -133,67 +133,9 @@ func (e ends) limitedBy() string {
 	return "no single cause"
 }
 
-// metricLines describes both ends, for job get and the final summary.
-func (e ends) metricLines() []string {
-	var out []string
-	add := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
-	if m := e.src.GetSend(); m != nil && sendTotal(m) > 0 {
-		udp := e.src.GetProtocol() == pb.DataProtocol_DATA_PROTOCOL_UDP
-		line := fmt.Sprintf("sender\ttime: source %s, send %s", seconds(m.GetSourceSeconds()), seconds(m.GetSendSeconds()))
-		if udp {
-			line += ", window " + seconds(m.GetWindowSeconds())
-			if m.GetPacingSeconds() > 0 {
-				line += ", pacing " + seconds(m.GetPacingSeconds())
-			}
-		}
-		out = append(out, line+", confirm "+seconds(m.GetConfirmSeconds()))
-		if m.GetWindowBytes() > 0 || m.GetInflightBytes() > 0 {
-			flight := fmt.Sprintf("\twindow %s, in flight %s", formatBytes(m.GetWindowBytes()), formatBytes(m.GetInflightBytes()))
-			if m.GetPacingRateBps() > 0 {
-				flight += ", pacing at " + formatRate(m.GetPacingRateBps())
-			}
-			out = append(out, flight)
-		}
-		if m.GetRttLastMs() > 0 {
-			rtt := fmt.Sprintf("\trtt min %.1f ms, last %.1f ms", m.GetRttMinMs(), m.GetRttLastMs())
-			if m.GetRttMaxMs() > 0 {
-				rtt += fmt.Sprintf(", max %.1f ms", m.GetRttMaxMs())
-			}
-			out = append(out, rtt)
-		}
-		if udp {
-			resent := m.GetRetransmitsGap() + m.GetRetransmitsTimeout()
-			add("\tpackets %d sent, %d resent (%d%%): %d after a gap, %d after a timeout", m.GetPacketsSent(), resent,
-				int(share(float64(resent), float64(m.GetPacketsSent()))*100+0.5), m.GetRetransmitsGap(), m.GetRetransmitsTimeout())
-			add("\tACKs received %d (%s)", m.GetAcksReceived(), formatBytes(m.GetAckBytes()))
-		}
-		if m.GetTcpConnections() > 0 {
-			add("\ttcp: %d connections, %d retransmits, delivering %s", m.GetTcpConnections(), m.GetTcpRetransmits(), formatRate(m.GetTcpDeliveryRateBps()))
-			add("\ttcp busy %s, of which waiting on receiver %s, on send buffer %s", seconds(m.GetTcpBusySeconds()),
-				seconds(m.GetTcpRwndLimitedSeconds()), seconds(m.GetTcpSndbufLimitedSeconds()))
-		}
-	}
-	if m := e.dst.GetReceive(); m != nil {
-		add("receiver\ttime: wait %s, process %s, write %s, sync %s", seconds(m.GetWaitSeconds()), seconds(m.GetProcessSeconds()),
-			seconds(m.GetWriteSeconds()), seconds(m.GetSyncSeconds()))
-		add("\treceived %s", formatBytes(e.dst.GetBytesDone()))
-		if e.dst.GetProtocol() == pb.DataProtocol_DATA_PROTOCOL_UDP {
-			add("\tpackets %d received, %d duplicate, %d out of order, %d gaps open", m.GetPackets(), m.GetDuplicates(), m.GetOutOfOrder(), m.GetGaps())
-			add("\tdropped %d in groverd's queue, %d in the kernel; queue %d/%d", m.GetQueueDrops(), m.GetSocketDrops(), m.GetQueuePackets(), m.GetQueueCapacity())
-			add("\tACKs sent %d (%s), one per %.1f packets", m.GetAcksSent(), formatBytes(m.GetAckBytes()), share(float64(m.GetPackets()), float64(m.GetAcksSent())))
-		}
-	}
-	if len(out) > 0 {
-		if v := e.limitedBy(); v != "" {
-			add("limited by\t%s", v)
-		}
-	}
-	return out
-}
-
 // liveLines is the in-place view of a running transfer.
 func (e ends) liveLines(recent ends) []string {
-	lines := []string{progressLine(e.src)}
+	lines := []string{liveHeader(e.src), progressBody(e.src)}
 	m := e.src.GetSend()
 	var detail []string
 	if e.dst != nil {

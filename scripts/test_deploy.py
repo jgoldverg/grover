@@ -186,8 +186,8 @@ class PlatformTests(Base):
 
     def test_a_protocol_that_cannot_open_is_a_note(self):
         def run(*command, **_):
-            if "--json" in command:
-                return subprocess.CompletedProcess([], 0, '{"routes": []}', "")
+            if "-f" in command:
+                return subprocess.CompletedProcess([], 0, '[]', "")
             if "prepare" in command and "tcp" in command:
                 return subprocess.CompletedProcess([], 1, "", "error: buff cannot reach mini directly\n")
             return subprocess.CompletedProcess([], 0, "", "")
@@ -281,3 +281,17 @@ class MultipleInventoryTests(Base):
     def test_ssh_config_per_node(self):
         self.assertEqual(deploy.ssh_configs([{"ssh_config": "x", "nodes": {"a": {}}}, {"ssh_config": "y", "nodes": {"b": {}}}]),
                          {"a": "x", "b": "y"})
+
+
+class SkipTests(Base):
+    def test_skip_leaves_a_node_out(self):
+        with patch.object(deploy, "deploy") as install, patch.object(deploy, "connect"), \
+                patch.object(deploy, "prepare_routes"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(deploy.main(["--inventory", str(self.write()), "--skip", "r", "--no-routes"]), 0)
+        self.assertEqual(sorted(install.call_args.args[0][0]["nodes"]), ["a", "b"])
+
+    def test_probe_reports_ssh_errors(self):
+        failure = subprocess.CalledProcessError(255, ["ssh"], output="", stderr="ssh: connect to host clem port 22: Connection timed out\n")
+        with patch.object(deploy, "on_node", side_effect=failure), \
+                self.assertRaisesRegex(RuntimeError, "ssh failed: ssh: connect to host clem port 22: Connection timed out"):
+            deploy.probe("cfg", "clem")

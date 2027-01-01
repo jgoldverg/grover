@@ -137,9 +137,6 @@ func profileList(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if a.jsonOut {
-				return printJSON(cmd.OutOrStdout(), cfg)
-			}
 			status := map[string]string{}
 			if !noCheck {
 				for _, c := range a.checkNodes(cmd.Context(), cfg.ProfileNames()) {
@@ -149,8 +146,30 @@ func profileList(a *app) *cobra.Command {
 					}
 				}
 			}
-			printProfiles(cmd, cfg, status)
-			return nil
+			type entry struct {
+				Name    string `json:"name"`
+				Default bool   `json:"default"`
+				Status  string `json:"status"`
+				Server  string `json:"server"`
+				TLS     bool   `json:"tls"`
+				SSHUser string `json:"sshUser"`
+				SSHJump string `json:"sshJump"`
+				CACert  string `json:"caCert"`
+			}
+			var entries []entry
+			for _, name := range cfg.ProfileNames() {
+				p := cfg.Profiles[name]
+				e := entry{Name: name, Default: name == cfg.ActiveProfile, Status: status[name], Server: p.ServerURL,
+					TLS: !p.InsecureControl, CACert: p.CACertFile}
+				if p.Enabled() {
+					e.SSHUser, e.SSHJump = p.User, p.Jump
+				}
+				entries = append(entries, e)
+			}
+			return a.emit(cmd.OutOrStdout(), entries, func() error {
+				printProfiles(cmd, cfg, status)
+				return nil
+			})
 		},
 	}
 	cmd.Flags().BoolVar(&noCheck, "no-check", false, "do not ask each node whether it is up")
@@ -186,26 +205,64 @@ func profileDelete(a *app) *cobra.Command {
 // printProfiles lists profiles; status (name -> up/down) is empty when the
 // nodes were not checked.
 func printProfiles(cmd *cobra.Command, cfg config.Client, status map[string]string) {
-	t := table(cmd.OutOrStdout())
-	fmt.Fprintln(t, "\tNAME\tSTATUS\tSERVER\tTLS\tSSH USER\tSSH JUMP\tCA CERT")
+	w := cmd.OutOrStdout()
+	if len(cfg.Profiles) == 0 {
+		fmt.Fprintf(w, "no profiles; default node is %s\n", cfg.ServerURL)
+		return
+	}
+	type row struct{ mark, name, status, server, tls, user, jump, ca string }
+	var rows []row
+	var anyTLS, anySSH, anyJump, anyCA bool
 	for _, name := range cfg.ProfileNames() {
 		p := cfg.Profiles[name]
-		mark := ""
+		r := row{name: name, status: dash(status[name]), server: p.ServerURL, tls: "no", user: "-", jump: "-", ca: dash(p.CACertFile)}
 		if name == cfg.ActiveProfile {
-			mark = "*"
+			r.mark = "*"
 		}
-		tls := "yes"
-		if p.InsecureControl {
-			tls = "no"
+		if !p.InsecureControl {
+			r.tls, anyTLS = "yes", true
 		}
-		user, jump := "-", "-"
 		if p.Enabled() {
-			user, jump = p.User, dash(p.Jump)
+			r.user, anySSH = p.User, true
+			if p.Jump != "" {
+				r.jump, anyJump = p.Jump, true
+			}
 		}
-		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", mark, name, dash(status[name]), p.ServerURL, tls, user, jump, dash(p.CACertFile))
+		anyCA = anyCA || p.CACertFile != ""
+		rows = append(rows, r)
+	}
+	// Columns that say nothing for any profile are left out.
+	head := []string{"", "NAME", "STATUS", "SERVER"}
+	if anyTLS {
+		head = append(head, "TLS")
+	}
+	if anySSH {
+		head = append(head, "SSH USER")
+	}
+	if anyJump {
+		head = append(head, "SSH JUMP")
+	}
+	if anyCA {
+		head = append(head, "CA CERT")
+	}
+	t := table(w)
+	fmt.Fprintln(t, strings.Join(head, "\t"))
+	for _, r := range rows {
+		cols := []string{r.mark, r.name, r.status, r.server}
+		if anyTLS {
+			cols = append(cols, r.tls)
+		}
+		if anySSH {
+			cols = append(cols, r.user)
+		}
+		if anyJump {
+			cols = append(cols, r.jump)
+		}
+		if anyCA {
+			cols = append(cols, r.ca)
+		}
+		fmt.Fprintln(t, strings.Join(cols, "\t"))
 	}
 	t.Flush()
-	if len(cfg.Profiles) == 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "no profiles; default node is %s\n", cfg.ServerURL)
-	}
+	fmt.Fprintln(w, "\n* default node")
 }

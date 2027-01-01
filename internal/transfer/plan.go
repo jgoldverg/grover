@@ -184,29 +184,3 @@ type byteRange struct {
 	offset int64
 	length int64
 }
-
-// splitRanges divides size bytes into at most n near-equal ranges. A zero-size
-// file still gets one empty range so it is created on the destination.
-func splitRanges(size int64, n int) []byteRange {
-	if n < 1 {
-		n = 1
-	}
-	if size <= 0 {
-		return []byteRange{{0, 0}}
-	}
-	if int64(n) > size {
-		n = int(size)
-	}
-	out := make([]byteRange, 0, n)
-	base, rem := size/int64(n), size%int64(n)
-	var off int64
-	for i := 0; i < n; i++ {
-		l := base
-		if int64(i) < rem {
-			l++
-		}
-		out = append(out, byteRange{off, l})
-		off += l
-	}
-	return out
-}

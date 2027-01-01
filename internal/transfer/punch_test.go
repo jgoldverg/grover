@@ -148,7 +148,7 @@ func TestPunchAddressesIncludeAdvertised(t *testing.T) {
 
 func TestSocketsNeeded(t *testing.T) {
 	for _, c := range []struct {
-		conc, par uint32
+		conc, par   uint32
 		files, want int
 	}{
 		{4, 8, 1, 8},    // one file uses only its own streams
@@ -187,5 +187,21 @@ func TestEnergyLogSetAsideWhenLayoutChanges(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal("a log with the same layout should stay")
+	}
+}
+
+// A destination job's time ends when its last stream finishes, not after the
+// idle wait that confirms no more files are coming.
+func TestReceiveFinishIsLastStreamNotIdleWait(t *testing.T) {
+	r := newReceiver("", nil)
+	h := r.begin(receiveInfo{JobID: "j", Destination: Discard, RelativePath: "a", FileSize: 10, StreamID: 1, Length: 10})
+	h.Done(nil)
+	ended := time.Now()
+	time.Sleep(200 * time.Millisecond) // stands in for the 5 s idle wait
+	j := r.get("j")
+	j.finalize.Stop()
+	r.finish(j)
+	if got := j.finishedAt; got.After(ended) || ended.Sub(got) > 50*time.Millisecond {
+		t.Fatalf("finished at %v, last stream ended at %v: the idle wait was counted", got, ended)
 	}
 }
