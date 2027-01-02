@@ -21,8 +21,9 @@ const nodeCheckTimeout = 8 * time.Second
 
 func nodeCommand(a *app) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "node",
-		Short: "Check and describe groverd nodes",
+		Use:     "node",
+		Aliases: []string{"n"},
+		Short:   "Check and describe groverd nodes",
 	}
 	cmd.AddCommand(nodeStatus(a), nodeInfo(a))
 	return cmd

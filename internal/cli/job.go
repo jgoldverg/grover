@@ -22,193 +22,116 @@ import (
 type nodeFlags struct{ node, route string }
 
 func (n *nodeFlags) register(cmd *cobra.Command) {
-	cmd.Flags().StringVarP(&n.node, "node", "n", "", "node to ask (profile or host:port); default: find each job on every profile")
-	cmd.Flags().StringVarP(&n.route, "route", "r", "", "ask both ends of this route")
-}
-
-// conns returns the nodes to ask: both ends of --route, --node, or every
-// profile when neither is given (the default node if there are none).
-func (n *nodeFlags) conns(ctx context.Context, a *app) ([]*client.Conn, error) {
-	var names []string
-	switch {
-	case n.route != "" && n.node != "":
-		return nil, errorf("use --node or --route, not both")
-	case n.route != "":
-		r, err := a.route(ctx, n.route)
-		if err != nil {
-			return nil, err
-		}
-		names = []string{r.A, r.B}
-	case n.node != "":
-		names = []string{n.node}
-	default:
-		names = a.allNodes()
-	}
-	if len(names) == 1 {
-		c, err := a.conn(ctx, names[0])
-		if err != nil {
-			return nil, err
-		}
-		return []*client.Conn{c}, nil
-	}
-	// Several nodes: ask the ones that answer; a down node does not block the rest.
-	var (
-		mu  sync.Mutex
-		out []*client.Conn
-	)
-	a.onNodes(ctx, names, func(_ context.Context, c *client.Conn) error {
-		mu.Lock()
-		out = append(out, c)
-		mu.Unlock()
-		return nil
-	})
-	if len(out) == 0 {
-		return nil, errorf("no node answered (%s)", strings.Join(names, ", "))
-	}
-	slices.SortFunc(out, func(x, y *client.Conn) int { return strings.Compare(x.Node.Name, y.Node.Name) })
-	return out, nil
-}
-
-// connFor returns the node to ask about one job: the one that sent it.
-func (n *nodeFlags) connFor(ctx context.Context, a *app, jobID string) (*client.Conn, error) {
-	conns, err := n.conns(ctx, a)
-	if err != nil {
-		return nil, err
-	}
-	if len(conns) == 1 {
-		return conns[0], nil
-	}
-	var receiver *client.Conn
-	for _, c := range conns {
-		j, err := c.Transfers.GetJob(ctx, &pb.GetJobRequest{JobId: jobID})
-		switch {
-		case err != nil:
-		case j.Role == pb.EndpointRole_ENDPOINT_ROLE_SOURCE:
-			return c, nil
-		case receiver == nil:
-			receiver = c
-		}
-	}
-	if receiver != nil {
-		return receiver, nil // the sender forgot it (groverd restarted); the receiver still knows it
-	}
-	return nil, errorf("no node knows job %s", jobID)
-}
-
-// eachJob runs fn for every job id on the node that has it, in order, and
-// carries on past failures, which it returns together.
-func eachJob(ctx context.Context, a *app, n *nodeFlags, ids []string, fn func(id string, c *client.Conn) error) error {
-	var errs []error
-	for _, id := range ids {
-		c, err := n.connFor(ctx, a, id)
-		if err == nil {
-			err = fn(id, c)
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", id, err))
-		}
-	}
-	return errors.Join(errs...)
+	cmd.Flags().StringVarP(&n.node, "node", "n", "", "ask only this node (profile or host:port); default: every profile")
+	cmd.Flags().StringVarP(&n.route, "route", "r", "", "only this route's jobs (asks its two ends)")
 }
 
 func jobCommand(a *app) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "job",
-		Short: "Inspect, watch, tune, and cancel jobs; read job history",
+		Use:     "job",
+		Aliases: []string{"j"},
+		Short:   "Inspect, watch, tune, and cancel jobs; read job history",
 		Long: `Jobs live on the node that sends the data (a route's source node). The
 destination node also answers "job get" for the same id with its receive-side view.
 
-Commands that take job ids take any number of them, and find each job on
-every profile unless --node or --route says where to look.`,
+Every job command asks every profile at once (--node or --route narrows it).
+Name jobs by whole id, by a part of one that names a single job (203.23), or
+by a glob for several ('gts-20270101T235239-*'). Without ids, --state,
+--since, --route or --node pick the jobs: "grover job cancel -s active".
+
+"j" is short for "job": grover j ls, grover j get 203.23.`,
 	}
 	cmd.AddCommand(jobList(a), jobGet(a), jobWatch(a), jobTune(a), jobCancel(a), historyCommand(a))
 	return cmd
 }
 
 func jobList(a *app) *cobra.Command {
-	var n nodeFlags
+	var q jobQuery
+	var limit int
+	var quiet bool
 	cmd := &cobra.Command{
-		Use: "list", Aliases: []string{"ls"}, Short: "List jobs, one row each (every profile unless --node or --route)", Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			conns, err := n.conns(cmd.Context(), a)
+		Use:     "list [id-or-pattern...]",
+		Aliases: []string{"ls"},
+		Args:    cobra.ArbitraryArgs,
+		Short:   "List jobs on every profile, newest first, one row each",
+		Long: `List jobs on every profile (or --node / both ends of --route), newest first.
+Arguments narrow the list: a part of a job id (203.23, 20270101T2352) or a
+glob ('gts-20270101*').`,
+		Example: `  grover j ls                                  # every job on every node
+  grover j ls -s active                        # running, paused or waiting
+  grover j ls 20270101T235239 -s failed        # one schedule run's failures
+  grover j ls --since 1h --proto udp -l 10
+  grover j ls -s running -q | xargs grover job cancel`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if quiet && a.format != "" {
+				return errorf("use -q or -f, not both")
+			}
+			all, err := q.jobs(cmd.Context(), a, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
-			rows := map[string]*jobRow{}
-			for _, c := range conns {
-				list, err := c.Transfers.ListJobs(cmd.Context(), &pb.ListJobsRequest{RouteId: n.route})
-				if err != nil {
-					return err
-				}
-				for _, j := range list.GetJobs() {
-					r := rows[j.JobId]
-					if r == nil {
-						r = &jobRow{}
-						rows[j.JobId] = r
-					}
-					if j.Role == pb.EndpointRole_ENDPOINT_ROLE_SOURCE {
-						r.job, r.from = j, c.Node.Name
-						if j.GetDestinationControl() != "" {
-							r.to = a.cfg.NameOf(j.GetDestinationControl())
-						}
-					} else {
-						r.to = c.Node.Name
-						if r.job == nil {
-							r.job = j
-						}
-					}
-				}
+			ids := make([]string, len(all))
+			byID := make(map[string]*jobEntry, len(all))
+			for i, e := range all {
+				ids[i], byID[e.job.JobId] = e.job.JobId, e
 			}
-			list := make([]*jobRow, 0, len(rows))
-			for _, r := range rows {
-				list = append(list, r)
+			ids, err = matchIDs(ids, args, false)
+			if err != nil {
+				return err
 			}
-			slices.SortFunc(list, func(x, y *jobRow) int {
-				return cmp.Compare(y.job.GetStartedAtUnixNano(), x.job.GetStartedAtUnixNano())
+			slices.SortStableFunc(ids, func(x, y string) int { // patterns keep newest first
+				return cmp.Compare(byID[y].job.StartedAtUnixNano, byID[x].job.StartedAtUnixNano)
 			})
-			jobs := make([]*pb.Job, len(list))
-			for i, r := range list {
-				jobs[i] = r.job
+			if limit > 0 && len(ids) > limit {
+				ids = ids[:limit]
+			}
+			list := make([]*jobEntry, len(ids))
+			jobs := make([]*pb.Job, len(ids))
+			for i, id := range ids {
+				list[i], jobs[i] = byID[id], byID[id].job
 			}
 			w := cmd.OutOrStdout()
+			if quiet {
+				for _, id := range ids {
+					fmt.Fprintln(w, id)
+				}
+				return nil
+			}
 			return a.emit(w, jobs, func() error {
 				t := table(w)
-				fmt.Fprintln(t, "JOB\tSTATE\tPATH\tROUTE\tPROTO\tPROGRESS\tAVG\tSTARTED")
+				fmt.Fprintln(t, "JOB\tSTATE\tPATH\tROUTE\tPROTO\tPROGRESS\tAVG\tSOURCE ENERGY\tDEST ENERGY\tSTARTED")
 				for _, r := range list {
 					j := r.job
-					fmt.Fprintf(t, "%s\t%s\t%s -> %s\t%s\t%s\t%s of %s\t%s\t%s\n", j.JobId, stateName(j.State), dash(r.from), dash(r.to),
+					fmt.Fprintf(t, "%s\t%s\t%s -> %s\t%s\t%s\t%s of %s\t%s\t%s\t%s\t%s\n", j.JobId, stateName(j.State), dash(r.from), dash(r.to),
 						dash(j.RouteId), protoName(j.Protocol), formatBytes(j.BytesDone), formatBytes(j.BytesTotal),
-						formatRate(j.AverageBps), formatTime(j.StartedAtUnixNano))
+						formatRate(j.AverageBps), joulesOrDash(r.srcJ), joulesOrDash(r.dstJ), formatTime(j.StartedAtUnixNano))
 				}
 				return t.Flush()
 			})
 		},
 	}
-	n.register(cmd)
+	q.register(cmd, true)
+	cmd.Flags().IntVarP(&limit, "limit", "l", 0, "show at most this many (newest); 0 = all")
+	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "print job ids only, one per line (for xargs)")
 	return cmd
 }
 
-// jobRow is one job in a list: the sender's view when there is one (the
-// receiver's can say running for a few seconds after the job ended), and the
-// nodes at both ends.
-type jobRow struct {
-	job      *pb.Job
-	from, to string
-}
+const jobArgs = "[id-or-pattern...]"
 
 func jobGet(a *app) *cobra.Command {
-	var n nodeFlags
+	var q jobQuery
 	var all bool
 	cmd := &cobra.Command{
-		Use: "get <job-id>...", Short: "Show jobs from every node on their path, with energy", Args: cobra.MinimumNArgs(1),
+		Use: "get " + jobArgs, Aliases: []string{"show"}, Short: "Show jobs from every node on their path, with energy",
+		Example: "  grover job get 203.23\n  grover job get -s running",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var reports []report
-			err := eachJob(cmd.Context(), a, &n, args, func(id string, c *client.Conn) error {
-				e, err := a.getBoth(cmd.Context(), c, id, fileView(all))
+			err := q.each(cmd.Context(), a, args, cmd.ErrOrStderr(), func(e *jobEntry) error {
+				both, err := a.getBoth(cmd.Context(), e.conn, e.job.JobId, fileView(all))
 				if err != nil {
 					return err
 				}
-				reports = append(reports, a.withEnergy(cmd.Context(), a.newReport(e, c)))
+				reports = append(reports, a.withEnergy(cmd.Context(), a.newReport(both, e.conn)))
 				return nil
 			})
 			if perr := a.printReports(cmd.OutOrStdout(), reports); perr != nil {
@@ -217,26 +140,25 @@ func jobGet(a *app) *cobra.Command {
 			return err
 		},
 	}
-	n.register(cmd)
+	q.register(cmd, true)
 	cmd.Flags().BoolVar(&all, "files", false, "list every file, not only running/failed ones")
 	return cmd
 }
 
 func jobWatch(a *app) *cobra.Command {
-	var n nodeFlags
+	var q jobQuery
 	var interval time.Duration
 	cmd := &cobra.Command{
-		Use: "watch <job-id>...", Short: "Follow jobs until they finish", Args: cobra.MinimumNArgs(1),
+		Use: "watch " + jobArgs, Aliases: []string{"w"}, Short: "Follow jobs until they finish",
+		Example: "  grover job watch -s active     # everything in flight",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var (
-				conns []*client.Conn
-				ids   []string
-			)
-			if err := eachJob(cmd.Context(), a, &n, args, func(id string, c *client.Conn) error {
-				conns, ids = append(conns, c), append(ids, id)
-				return nil
-			}); err != nil {
+			jobs, err := q.pick(cmd.Context(), a, args, cmd.ErrOrStderr())
+			if err != nil {
 				return err
+			}
+			conns, ids := make([]*client.Conn, len(jobs)), make([]string, len(jobs))
+			for i, e := range jobs {
+				conns[i], ids[i] = e.conn, e.job.JobId
 			}
 			finals, err := watchJobs(cmd.Context(), a, conns, ids, interval, cmd.OutOrStdout())
 			if err != nil {
@@ -245,16 +167,16 @@ func jobWatch(a *app) *cobra.Command {
 			return reportFinals(a, cmd.OutOrStdout(), conns, finals, false)
 		},
 	}
-	n.register(cmd)
+	q.register(cmd, true)
 	cmd.Flags().DurationVar(&interval, "interval", time.Second, "refresh interval")
 	return cmd
 }
 
 func jobTune(a *app) *cobra.Command {
-	var n nodeFlags
+	var q jobQuery
 	var tf tuningFlags
 	cmd := &cobra.Command{
-		Use:   "tune <job-id>...",
+		Use:   "tune " + jobArgs,
 		Short: "Change running jobs' tuning",
 		Long: `Concurrency, parallelism and piece size take effect on files already in
 flight, over TCP and UDP. More parallelism adds streams at once; less stops
@@ -262,8 +184,7 @@ streams after the piece they are sending (TCP) or from their next packet,
 once what they sent is acknowledged (UDP). Less concurrency pauses the newest
 files the same way; they resume where they stopped when a slot frees, before
 any new file starts. Other settings apply to files that start after the change.`,
-		Example: "  grover job tune job-20261122-1 job-20261122-2 -c 16 -P 4",
-		Args:    cobra.MinimumNArgs(1),
+		Example: "  grover job tune 203.23 -P 16\n  grover job tune -s running -c 16 -P 4     # every running job",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			t, err := tf.tuning()
 			if err != nil {
@@ -273,8 +194,8 @@ any new file starts. Other settings apply to files that start after the change.`
 				return errorf("nothing to change; give at least one tuning flag (see --help)")
 			}
 			var jobs []*pb.Job
-			err = eachJob(cmd.Context(), a, &n, args, func(id string, c *client.Conn) error {
-				j, err := c.Transfers.TuneJob(cmd.Context(), &pb.TuneJobRequest{JobId: id, Tuning: t.PB()})
+			err = q.each(cmd.Context(), a, args, cmd.ErrOrStderr(), func(e *jobEntry) error {
+				j, err := e.conn.Transfers.TuneJob(cmd.Context(), &pb.TuneJobRequest{JobId: e.job.JobId, Tuning: t.PB()})
 				if err == nil {
 					jobs = append(jobs, j)
 				}
@@ -292,21 +213,22 @@ any new file starts. Other settings apply to files that start after the change.`
 			return err
 		},
 	}
-	n.register(cmd)
+	q.register(cmd, true)
 	tf.register(cmd.Flags())
 	return cmd
 }
 
 func jobCancel(a *app) *cobra.Command {
-	var n nodeFlags
+	var q jobQuery
 	cmd := &cobra.Command{
-		Use: "cancel <job-id>...", Short: "Cancel running jobs", Args: cobra.MinimumNArgs(1),
-		Example: `  grover job cancel job-1 job-2
-  grover job list -f '{{if eq .state "RUNTIME_STATE_RUNNING"}}{{.jobId}}{{end}}' | xargs grover job cancel`,
+		Use: "cancel " + jobArgs, Aliases: []string{"stop"}, Short: "Cancel running jobs",
+		Example: `  grover job cancel 203.23 168.23
+  grover job cancel 'gts-20270101T235239-*'
+  grover job cancel -s active               # everything in flight`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var jobs []*pb.Job
-			err := eachJob(cmd.Context(), a, &n, args, func(id string, c *client.Conn) error {
-				j, err := c.Transfers.AbortJob(cmd.Context(), &pb.JobRef{JobId: id})
+			err := q.each(cmd.Context(), a, args, cmd.ErrOrStderr(), func(e *jobEntry) error {
+				j, err := e.conn.Transfers.AbortJob(cmd.Context(), &pb.JobRef{JobId: e.job.JobId})
 				if err == nil {
 					jobs = append(jobs, j)
 				}
@@ -324,7 +246,7 @@ func jobCancel(a *app) *cobra.Command {
 			return err
 		},
 	}
-	n.register(cmd)
+	q.register(cmd, true)
 	return cmd
 }
 
@@ -332,194 +254,314 @@ func jobCancel(a *app) *cobra.Command {
 
 func historyCommand(a *app) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "history",
-		Short: "Read job logs kept on a node (manifest, final state, snapshots, energy)",
+		Use:     "history",
+		Aliases: []string{"hist"},
+		Short:   "Read job logs kept on a node (manifest, final state, snapshots, energy)",
 	}
 	cmd.AddCommand(historyList(a), historyGet(a), historySnapshots(a), historyEnergy(a))
 	return cmd
 }
 
-type historyFlags struct {
-	nodeFlags
+// historyQuery picks logged jobs like jobQuery, from the logs on each node.
+type historyQuery struct {
+	jobQuery
 	dest bool
 }
 
-func (h *historyFlags) register(cmd *cobra.Command) {
-	h.nodeFlags.register(cmd)
+func (h *historyQuery) register(cmd *cobra.Command) {
+	h.jobQuery.register(cmd, false)
 	cmd.Flags().BoolVar(&h.dest, "dest", false, "read the destination-side log instead of the source-side one")
 }
 
-// connFor returns the node holding the log for one job and role. Logs outlive
-// the in-memory job, so with --route both ends are asked for the log itself.
-func (h *historyFlags) connFor(ctx context.Context, a *app, jobID string) (*client.Conn, error) {
-	conns, err := h.conns(ctx, a)
-	if err != nil {
-		return nil, err
-	}
-	if len(conns) == 1 {
-		return conns[0], nil
-	}
-	for _, c := range conns {
-		if _, err := c.History.GetHistory(ctx, &pb.HistoryRef{JobId: jobID, Role: h.role()}); err == nil {
-			return c, nil
-		}
-	}
-	return nil, errorf("no node has a %s log for job %s", roleName(h.role()), jobID)
-}
-
-func (h *historyFlags) role() pb.EndpointRole {
+func (h *historyQuery) role() pb.EndpointRole {
 	if h.dest {
 		return pb.EndpointRole_ENDPOINT_ROLE_DESTINATION
 	}
 	return pb.EndpointRole_ENDPOINT_ROLE_SOURCE
 }
 
+// historyRow is one logged job: the sender's entry when there is one, and
+// each end's entry, node and energy while the job ran.
+type historyRow struct {
+	entry            *pb.HistoryEntry
+	src, dst         *pb.HistoryEntry
+	from, to         string
+	srcConn, dstConn *client.Conn
+}
+
+// rows lists logged jobs passing the flags, newest first. limit is per node
+// (0 = all).
+func (h *historyQuery) rows(ctx context.Context, a *app, warn io.Writer, limit uint32) ([]*historyRow, error) {
+	keep, err := h.filter()
+	if err != nil {
+		return nil, err
+	}
+	req := &pb.ListHistoryRequest{RouteId: h.route, Limit: limit}
+	if h.since > 0 {
+		req.SinceUnixNano = time.Now().Add(-h.since).UnixNano()
+	}
+	conns, lists, err := h.askNodes(ctx, a, warn, func(ctx context.Context, c *client.Conn) (any, error) {
+		list, err := c.History.ListHistory(ctx, req)
+		return list.GetJobs(), err
+	})
+	if err != nil {
+		return nil, err
+	}
+	byID := map[string]*historyRow{}
+	for i, c := range conns {
+		for _, e := range lists[i].([]*pb.HistoryEntry) {
+			r := byID[e.JobId]
+			if r == nil {
+				r = &historyRow{}
+				byID[e.JobId] = r
+			}
+			if e.Role == pb.EndpointRole_ENDPOINT_ROLE_SOURCE {
+				r.entry, r.src, r.from, r.srcConn = e, e, c.Node.Name, c
+				continue
+			}
+			r.dst, r.to, r.dstConn = e, c.Node.Name, c
+			if r.entry == nil {
+				r.entry = e
+			}
+		}
+	}
+	out := make([]*historyRow, 0, len(byID))
+	for _, r := range byID {
+		if keep(r.entry.State, 0, r.entry.StartedAtUnixNano) {
+			out = append(out, r)
+		}
+	}
+	slices.SortFunc(out, func(x, y *historyRow) int {
+		if c := cmp.Compare(y.entry.StartedAtUnixNano, x.entry.StartedAtUnixNano); c != 0 {
+			return c
+		}
+		return strings.Compare(x.entry.JobId, y.entry.JobId)
+	})
+	return out, nil
+}
+
+// pickLogs returns the logged jobs the arguments and flags name, in
+// argument order, and errors for arguments that name none (or several).
+func (h *historyQuery) pickLogs(ctx context.Context, a *app, args []string, warn io.Writer) ([]*historyRow, error) {
+	if len(args) == 0 && !h.narrowed() {
+		return nil, errNoSelection
+	}
+	rows, err := h.rows(ctx, a, warn, 0)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]*historyRow, len(rows))
+	ids := make([]string, len(rows))
+	for i, r := range rows {
+		ids[i], byID[r.entry.JobId] = r.entry.JobId, r
+	}
+	picked, perr := matchIDs(ids, args, true)
+	if len(picked) == 0 && perr == nil {
+		return nil, errorf("no logged job matches")
+	}
+	out := make([]*historyRow, len(picked))
+	for i, id := range picked {
+		out[i] = byID[id]
+	}
+	return out, perr
+}
+
+// eachLog runs fn with the node holding the chosen role's log for every
+// picked job, in order, and carries on past failures.
+func (h *historyQuery) eachLog(ctx context.Context, a *app, args []string, warn io.Writer, fn func(id string, c *client.Conn) error) error {
+	rows, err := h.pickLogs(ctx, a, args, warn)
+	errs := []error{err}
+	for _, r := range rows {
+		c := r.srcConn
+		if h.dest {
+			c = r.dstConn
+		}
+		err := errorf("no %s log", roleName(h.role()))
+		if c != nil {
+			err = fn(r.entry.JobId, c)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", r.entry.JobId, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// loggedReport builds a job's report from both ends' logs: each end's final
+// state, node, and energy while the job ran; relays' energy comes from
+// their power logs, as for a live job.
+func (a *app) loggedReport(ctx context.Context, r *historyRow) (report, error) {
+	var (
+		rep report
+		wg  sync.WaitGroup
+		mu  sync.Mutex
+	)
+	read := func(c *client.Conn, role pb.EndpointRole, dest bool) {
+		defer wg.Done()
+		rec, err := c.History.GetHistory(ctx, &pb.HistoryRef{JobId: r.entry.JobId, Role: role})
+		if err != nil || rec.Final == nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if dest {
+			rep.dst = rec.Final
+		} else {
+			rep.src = rec.Final
+		}
+		if rep.logs == nil {
+			rep.logs = map[string]string{}
+		}
+		rep.logs[roleName(role)] = rec.GetEntry().GetDir()
+	}
+	if r.srcConn != nil {
+		wg.Add(1)
+		go read(r.srcConn, pb.EndpointRole_ENDPOINT_ROLE_SOURCE, false)
+	}
+	if r.dstConn != nil {
+		wg.Add(1)
+		go read(r.dstConn, pb.EndpointRole_ENDPOINT_ROLE_DESTINATION, true)
+	}
+	wg.Wait()
+	if rep.src == nil && rep.dst == nil {
+		return rep, errorf("no final state logged (job still running, or groverd stopped mid-job)")
+	}
+	rep.srcName, rep.dstName = r.from, r.to
+	if rep.dstName == "" && rep.src.GetDestinationControl() != "" {
+		rep.dstName = a.cfg.NameOf(rep.src.GetDestinationControl())
+	}
+	rep = a.withEnergy(ctx, rep)
+	// The ends' own job logs hold their energy for the job; prefer them.
+	for _, e := range rep.energy {
+		var joules float64
+		switch e.GetRole() {
+		case "source":
+			joules = r.src.GetEnergyJoules()
+		case "destination":
+			joules = r.dst.GetEnergyJoules()
+		}
+		if joules > 0 {
+			e.Joules, e.Unavailable = joules, ""
+		}
+	}
+	return rep, nil
+}
+
 func historyList(a *app) *cobra.Command {
-	var n nodeFlags
+	var h historyQuery
 	var limit uint32
-	var since time.Duration
+	var quiet bool
 	cmd := &cobra.Command{
-		Use: "list", Aliases: []string{"ls"}, Short: "List logged jobs, newest first, one row each", Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			conns, err := n.conns(cmd.Context(), a)
+		Use: "list [id-or-pattern...]", Aliases: []string{"ls"}, Short: "List logged jobs on every profile, newest first, one row each",
+		Example: "  grover job history ls 20270101T235239 -l 0\n  grover job history ls -s failed --since 24h",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if quiet && a.format != "" {
+				return errorf("use -q or -f, not both")
+			}
+			perNode := limit // enough when nothing below drops rows
+			if len(args) > 0 || len(h.states) > 0 {
+				perNode = 0
+			}
+			rows, err := h.rows(cmd.Context(), a, cmd.ErrOrStderr(), perNode)
 			if err != nil {
 				return err
 			}
-			req := &pb.ListHistoryRequest{RouteId: n.route, Limit: limit}
-			if since > 0 {
-				req.SinceUnixNano = time.Now().Add(-since).UnixNano()
+			byID := make(map[string]*historyRow, len(rows))
+			ids := make([]string, len(rows))
+			for i, r := range rows {
+				ids[i], byID[r.entry.JobId] = r.entry.JobId, r
 			}
-			rows := map[string]*historyRow{}
-			var all []*pb.HistoryEntry
-			for _, c := range conns {
-				part, err := c.History.ListHistory(cmd.Context(), req)
-				if err != nil {
-					return err
-				}
-				for _, e := range part.GetJobs() {
-					all = append(all, e)
-					r := rows[e.JobId]
-					if r == nil {
-						r = &historyRow{}
-						rows[e.JobId] = r
-					}
-					if e.Role == pb.EndpointRole_ENDPOINT_ROLE_SOURCE {
-						r.entry, r.from, r.fromJ = e, c.Node.Name, e.EnergyJoules
-					} else {
-						r.to, r.toJ = c.Node.Name, e.EnergyJoules
-						if r.entry == nil {
-							r.entry = e
-						}
+			if ids, err = matchIDs(ids, args, false); err != nil {
+				return err
+			}
+			slices.SortStableFunc(ids, func(x, y string) int {
+				return cmp.Compare(byID[y].entry.StartedAtUnixNano, byID[x].entry.StartedAtUnixNano)
+			})
+			if limit > 0 && len(ids) > int(limit) {
+				ids = ids[:limit]
+			}
+			list := make([]*historyRow, len(ids))
+			var entries []*pb.HistoryEntry
+			for i, id := range ids {
+				r := byID[id]
+				list[i] = r
+				for _, e := range []*pb.HistoryEntry{r.src, r.dst} {
+					if e != nil {
+						entries = append(entries, e)
 					}
 				}
 			}
-			list := make([]*historyRow, 0, len(rows))
-			for _, r := range rows {
-				list = append(list, r)
+			w := cmd.OutOrStdout()
+			if quiet {
+				for _, id := range ids {
+					fmt.Fprintln(w, id)
+				}
+				return nil
 			}
-			slices.SortFunc(list, func(x, y *historyRow) int {
-				return cmp.Compare(y.entry.GetStartedAtUnixNano(), x.entry.GetStartedAtUnixNano())
-			})
-			return a.emit(cmd.OutOrStdout(), all, func() error {
-				return printHistoryTable(cmd.OutOrStdout(), list)
-			})
+			return a.emit(w, entries, func() error { return printHistoryTable(w, list) })
 		},
 	}
-	n.register(cmd)
-	cmd.Flags().Uint32Var(&limit, "limit", 50, "maximum entries per node (0 = all)")
-	cmd.Flags().DurationVar(&since, "since", 0, "only jobs started within this duration, e.g. 24h")
+	h.jobQuery.register(cmd, false)
+	cmd.Flags().Uint32VarP(&limit, "limit", "l", 50, "show at most this many (newest); 0 = all")
+	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "print job ids only, one per line (for xargs)")
 	return cmd
 }
 
-// historyRow is one logged job: the sender's log when there is one, and each
-// end's node and energy while the job ran.
-type historyRow struct {
-	entry      *pb.HistoryEntry
-	from, to   string
-	fromJ, toJ float64
+// joulesOrDash formats energy, or "-" when the node logged none.
+func joulesOrDash(v float64) string {
+	if v <= 0 {
+		return "-"
+	}
+	return formatJoules(v)
 }
 
 func printHistoryTable(w io.Writer, rows []*historyRow) error {
-	joules := func(v float64) string {
-		if v <= 0 {
-			return "-"
-		}
-		return formatJoules(v)
-	}
 	t := table(w)
 	fmt.Fprintln(t, "JOB\tSTATE\tPATH\tROUTE\tBYTES\tDURATION\tAVG\tSOURCE ENERGY\tDEST ENERGY\tSTARTED")
 	for _, r := range rows {
 		e := r.entry
 		fmt.Fprintf(t, "%s\t%s\t%s -> %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", e.JobId, stateName(e.State), dash(r.from), dash(r.to), dash(e.RouteId),
 			formatBytes(e.BytesDone), formatDuration(time.Duration(e.DurationSeconds*float64(time.Second))),
-			formatRate(e.ThroughputBps), joules(r.fromJ), joules(r.toJ), formatTime(e.StartedAtUnixNano))
+			formatRate(e.ThroughputBps), joulesOrDash(r.src.GetEnergyJoules()), joulesOrDash(r.dst.GetEnergyJoules()), formatTime(e.StartedAtUnixNano))
 	}
 	return t.Flush()
 }
 
 func historyGet(a *app) *cobra.Command {
-	var h historyFlags
+	var q historyQuery
 	cmd := &cobra.Command{
-		Use: "get <job-id>...", Short: "Show logged jobs: summary, manifest, and final state", Args: cobra.MinimumNArgs(1),
+		Use: "get " + jobArgs, Aliases: []string{"show"}, Short: "Show logged jobs from both ends' logs, like job get",
+		Example: "  grover job history get 77.22\n  grover job history get 'gts-20270101T235239-*.22'",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var recs []*pb.HistoryRecord
-			err := eachJob(cmd.Context(), a, &h.nodeFlags, args, func(id string, _ *client.Conn) error {
-				c, err := h.connFor(cmd.Context(), a, id)
+			rows, err := q.pickLogs(cmd.Context(), a, args, cmd.ErrOrStderr())
+			errs := []error{err}
+			var reports []report
+			for _, r := range rows {
+				rep, err := a.loggedReport(cmd.Context(), r)
 				if err != nil {
-					return err
+					errs = append(errs, fmt.Errorf("%s: %w", r.entry.JobId, err))
+					continue
 				}
-				rec, err := c.History.GetHistory(cmd.Context(), &pb.HistoryRef{JobId: id, Role: h.role()})
-				if err == nil {
-					recs = append(recs, rec)
-				}
-				return err
-			})
-			w := cmd.OutOrStdout()
-			if perr := a.emit(w, recs, func() error {
-				for i, rec := range recs {
-					if i > 0 {
-						fmt.Fprintln(w, "\n"+strings.Repeat("─", 40)+"\n")
-					}
-					printHistoryRecord(w, rec)
-				}
-				return nil
-			}); perr != nil {
+				reports = append(reports, rep)
+			}
+			if perr := a.printReports(cmd.OutOrStdout(), reports); perr != nil {
 				return perr
 			}
-			return err
+			return errors.Join(errs...)
 		},
 	}
-	h.register(cmd)
+	q.jobQuery.register(cmd, false)
 	return cmd
 }
 
-func printHistoryRecord(w io.Writer, rec *pb.HistoryRecord) {
-	head := section{}
-	head.add("log dir", "%s", rec.GetEntry().GetDir())
-	if e := rec.GetEntry().GetEnergyJoules(); e > 0 {
-		head.add("energy", "%s (this node, while the job ran)", formatJoules(e))
-	}
-	writeSections(w, []section{head})
-	fmt.Fprintln(w)
-	if rec.Final != nil {
-		report{ends: ends{src: asRole(rec.Final, false), dst: asRole(rec.Final, true)}}.print(w)
-		return
-	}
-	fmt.Fprintf(w, "no final.json yet (job running or groverd stopped mid-job); %d files planned\n", len(rec.Manifest.GetFiles()))
-}
-
 func historySnapshots(a *app) *cobra.Command {
-	var h historyFlags
+	var h historyQuery
 	var limit uint32
 	cmd := &cobra.Command{
-		Use: "snapshots <job-id>...", Short: "Print per-second snapshots (-f json for full records)", Args: cobra.MinimumNArgs(1),
+		Use: "snapshots " + jobArgs, Short: "Print per-second snapshots (-f json for full records)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var snaps []*pb.Job
-			err := eachJob(cmd.Context(), a, &h.nodeFlags, args, func(id string, _ *client.Conn) error {
-				c, err := h.connFor(cmd.Context(), a, id)
-				if err != nil {
-					return err
-				}
+			err := h.eachLog(cmd.Context(), a, args, cmd.ErrOrStderr(), func(id string, c *client.Conn) error {
 				list, err := c.History.ListSnapshots(cmd.Context(), &pb.ListSnapshotsRequest{JobId: id, Role: h.role(), Limit: limit})
 				if err == nil {
 					snaps = append(snaps, list.GetJobs()...)
@@ -574,17 +616,13 @@ func printSnapshots(w io.Writer, snaps []*pb.Job, dest bool) error {
 }
 
 func historyEnergy(a *app) *cobra.Command {
-	var h historyFlags
+	var h historyQuery
 	var limit uint32
 	cmd := &cobra.Command{
-		Use: "energy <job-id>...", Short: "Print jobs' raw energy.csv (one header, then every job's rows)", Args: cobra.MinimumNArgs(1),
+		Use: "energy " + jobArgs, Short: "Print jobs' raw energy.csv (one header, then every job's rows)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var logs []*pb.EnergyCSV
-			err := eachJob(cmd.Context(), a, &h.nodeFlags, args, func(id string, _ *client.Conn) error {
-				c, err := h.connFor(cmd.Context(), a, id)
-				if err != nil {
-					return err
-				}
+			err := h.eachLog(cmd.Context(), a, args, cmd.ErrOrStderr(), func(id string, c *client.Conn) error {
 				csv, err := c.History.GetEnergy(cmd.Context(), &pb.EnergyRequest{JobId: id, Role: h.role(), Limit: limit})
 				switch {
 				case err != nil:

@@ -158,7 +158,7 @@ func runTransfer(cmd *cobra.Command, a *app, o *transferOpts, args []string) err
 		}
 		if ephemeral != nil {
 			_, _ = srcConn.Transfers.AbortJob(context.WithoutCancel(ctx), &pb.JobRef{JobId: job.JobId})
-			fmt.Fprintf(out, "\naborted job %s\n", job.JobId)
+			fmt.Fprintf(out, "\ncanceled job %s\n", job.JobId)
 		} else {
 			fmt.Fprintf(out, "\ndetached; job %s keeps running. watch: grover job watch %s --node %s\n", job.JobId, job.JobId, srcConn.Node.Name)
 		}

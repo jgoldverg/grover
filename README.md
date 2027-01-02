@@ -100,7 +100,7 @@ once per item, with the JSON's field names:
 
 ```sh
 grover job list -f '{{.jobId}} {{.state}} {{.bytesDone}}'
-grover job list -f '{{if eq .state "RUNTIME_STATE_RUNNING"}}{{.jobId}}{{end}}' | xargs grover job cancel
+grover j ls -s running -q | xargs grover job cancel     # -q: ids only
 grover job get <id>... -f '{{.source.jobId}}{{range .energy}} {{.node}}={{.joules}}{{end}}'
 grover node status -f '{{.name}} {{.up}}'
 grover route list -f json | jq -r '.[].name'
@@ -152,17 +152,29 @@ grover route close uc-tacc
 ### Jobs
 
 ```sh
-grover job list                          # every profile; or --route uc-tacc, --node uc
-grover job watch <id>...                 # follows each until it ends
-grover job get <id>...                   # every node on the path: metrics, energy, what limits it
-grover job get <id> --node tacc          # only the destination's receive-side view
-grover job get <id> --files
-grover job tune <id>... -c 16 -P 8       # applies at once, to files in flight too
-grover job cancel <id>...
-
-Job commands take any number of ids and find each job on every profile; `--node`
-or `--route` says where to look instead.
+grover j ls                              # j = job: every profile, newest first
+grover j ls -s active                    # running, paused or waiting; also done, failed, canceled, finished
+grover j ls 20270101T235239 --since 2h   # a part of an id narrows the list (e.g. one schedule run)
+grover j ls --proto udp -l 10 -r uc-tacc # -l: newest 10; -r: one route; -n: one node
+grover job watch 203.23                  # follows each until it ends
+grover job get 203.23 168.23             # every node on the path: metrics, energy, what limits it
+grover job get 203.23 --node tacc        # only the destination's receive-side view
+grover job get 203.23 --files
+grover job tune -s running -c 16 -P 8    # applies at once, to files in flight too
+grover job cancel 'gts-20270101T235239-*'
 ```
+
+Every command group has a one-letter alias: `j` (job), `r` (route),
+`n` (node), `p` (profile), `s` (schedule), `e` (energy); `cp` is transfer.
+
+Every job command asks every profile at once; `--node` or `--route` narrows
+that. Name jobs by whole id, by a part that names exactly one job (`203.23`),
+or by a glob for several (`'gts-2027*'`). A part that matches several jobs is
+an error, so a short typo never cancels many. Without ids, `--state`,
+`--since`, `--route` or `--node` pick the jobs. `job history` (`hist`) works
+the same way on the job logs, which outlive the hour groverd keeps finished
+jobs in memory: `grover j hist get 77.22` prints the same report as `j get`,
+from both ends' logs.
 
 ### Tuning
 

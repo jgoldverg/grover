@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -624,5 +625,63 @@ func TestTransferSummary(t *testing.T) {
 	}
 	if out, err := env.run("job", "cancel", "sum-1", "nope"); err == nil || !strings.Contains(err.Error(), "nope") || !strings.Contains(out, "sum-1") {
 		t.Fatalf("cancel reports each id, and fails for the unknown one: %v\n%s", err, out)
+	}
+
+	// Querying: every profile by default, parts of ids, globs, filters, ids only.
+	if out := env.must("j", "ls", "-q"); out != "sum-2\nsum-1\n" {
+		t.Fatalf("j ls -q lists every job once, newest first: %q", out)
+	}
+	if out := env.must("j", "ls", "sum-1"); !strings.Contains(out, "SOURCE ENERGY") || !strings.Contains(out, "DEST ENERGY") {
+		t.Fatalf("job list shows each end's energy:\n%s", out)
+	}
+	if out := env.must("job", "ls", "-q", "-s", "active"); out != "" {
+		t.Fatalf("no job is active: %q", out)
+	}
+	if out := env.must("j", "ls", "-q", "-s", "done", "--proto", "tcp", "-l", "1"); out != "sum-2\n" {
+		t.Fatalf("j ls -s done -l 1: %q", out)
+	}
+	if out := env.must("job", "show", "m-2", "-f", "{{.source.jobId}}"); out != "sum-2\n" {
+		t.Fatalf("a unique part of an id names the job: %q", out)
+	}
+	if out := env.must("job", "get", "sum-*", "-f", "{{.source.jobId}}"); out != "sum-2\nsum-1\n" {
+		t.Fatalf("a glob names every match: %q", out)
+	}
+	if _, err := env.run("job", "cancel", "sum"); err == nil || !strings.Contains(err.Error(), "matches 2 jobs") {
+		t.Fatalf("an ambiguous part must not cancel several jobs: %v", err)
+	}
+	if _, err := env.run("job", "cancel"); err == nil || !strings.Contains(err.Error(), "--state") {
+		t.Fatalf("cancel with nothing picked: %v", err)
+	}
+	if out := env.must("job", "history", "ls", "-q", "sum-1"); out != "sum-1\n" {
+		t.Fatalf("history ls by part of an id: %q", out)
+	}
+	if out := env.must("job", "hist", "get", "-s", "done", "-f", "{{.source.jobId}}"); out != "sum-2\nsum-1\n" {
+		t.Fatalf("history get by state: %q", out) // the destination logs its final state after its idle wait
+	}
+}
+
+func TestMatchIDs(t *testing.T) {
+	ids := []string{"gts-2-203.23", "gts-2-168.23", "gts-1-203.23", "other"}
+	for _, c := range []struct {
+		patterns []string
+		unique   bool
+		want     []string
+		err      string
+	}{
+		{nil, true, ids, ""},
+		{[]string{"other"}, true, []string{"other"}, ""},
+		{[]string{"168"}, true, []string{"gts-2-168.23"}, ""},
+		{[]string{"203.23"}, true, nil, "matches 2 jobs"},
+		{[]string{"203.23"}, false, []string{"gts-2-203.23", "gts-1-203.23"}, ""},
+		{[]string{"gts-2-*"}, true, []string{"gts-2-203.23", "gts-2-168.23"}, ""},
+		{[]string{"168", "gts-2-*"}, true, []string{"gts-2-168.23", "gts-2-203.23"}, ""},
+		{[]string{"nope", "other"}, true, []string{"other"}, "nope: no job matches"},
+		{[]string{"nope"}, false, nil, ""},
+		{[]string{"[x"}, true, nil, "bad glob"},
+	} {
+		got, err := matchIDs(ids, c.patterns, c.unique)
+		if !slices.Equal(got, c.want) || (c.err == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.err)) {
+			t.Errorf("matchIDs(%q, unique=%v) = %q, %v; want %q, %q", c.patterns, c.unique, got, err, c.want, c.err)
+		}
 	}
 }

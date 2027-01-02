@@ -22,8 +22,9 @@ import (
 
 func routeCommand(a *app) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "route",
-		Short: "Define named paths between nodes",
+		Use:     "route",
+		Aliases: []string{"r"},
+		Short:   "Define named paths between nodes",
 		Long: `A route is a named, two-way path between two nodes, optionally through relays.
 Each transfer chooses its direction and protocol. Routes are stored on the
 default node.

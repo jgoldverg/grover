@@ -18,8 +18,9 @@ import (
 
 func energyCommand(a *app) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "energy",
-		Short: "Watch nodes' power draw (RAPL)",
+		Use:     "energy",
+		Aliases: []string{"e"},
+		Short:   "Watch nodes' power draw (RAPL)",
 	}
 	cmd.AddCommand(energyWatch(a))
 	return cmd

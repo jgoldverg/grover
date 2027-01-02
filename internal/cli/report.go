@@ -25,6 +25,7 @@ type report struct {
 	ends
 	srcName, dstName string
 	energy           []*pb.NodeJobEnergy // nil: not asked for
+	logs             map[string]string   // job log dir by role, for jobs read from logs
 }
 
 func (r report) proto() *pb.JobReport {
@@ -237,6 +238,9 @@ func (r report) print(w io.Writer) {
 	src := section{title: dash(r.srcName) + " (source)"}
 	addEnergy(&src, "source", r.srcName)
 	sendRows(&src, r.src)
+	if d := r.logs["source"]; d != "" {
+		src.add("log", "%s", d)
+	}
 	sections = append(sections, src)
 	for _, e := range r.energy {
 		if e.GetRole() == "relay" {
@@ -249,6 +253,9 @@ func (r report) print(w io.Writer) {
 		dst := section{title: dash(r.dstName) + " (destination)"}
 		addEnergy(&dst, "destination", r.dstName)
 		receiveRows(&dst, r.dst)
+		if d := r.logs["destination"]; d != "" {
+			dst.add("log", "%s", d)
+		}
 		sections = append(sections, dst)
 	}
 	if v := r.limitedBy(); v != "" && (r.src.GetSend() != nil || r.dst.GetReceive() != nil) {

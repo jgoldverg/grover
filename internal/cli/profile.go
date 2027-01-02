@@ -11,8 +11,9 @@ import (
 
 func profileCommand(a *app) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "profile",
-		Short: "Manage named groverd nodes (also usable as node:/path aliases)",
+		Use:     "profile",
+		Aliases: []string{"p"},
+		Short:   "Manage named groverd nodes (also usable as node:/path aliases)",
 	}
 	cmd.AddCommand(profileSet(a), profileUse(a), profileList(a), profileDelete(a))
 	return cmd

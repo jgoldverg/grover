@@ -18,6 +18,9 @@ func errorf(format string, args ...any) error { return fmt.Errorf(format, args..
 func table(w io.Writer) *tabwriter.Writer { return tabwriter.NewWriter(w, 0, 0, 2, ' ', 0) }
 
 func stateName(s pb.RuntimeState) string {
+	if s == pb.RuntimeState_RUNTIME_STATE_ABORTED {
+		return "canceled" // the CLI's word for it: grover job cancel
+	}
 	return strings.ToLower(strings.TrimPrefix(s.String(), "RUNTIME_STATE_"))
 }
 

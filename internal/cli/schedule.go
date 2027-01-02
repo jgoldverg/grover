@@ -31,8 +31,9 @@ import (
 
 func scheduleCommand(a *app) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "schedule",
-		Short: "Run GreenTransferScheduler CSV schedules, or queue future transfers",
+		Use:     "schedule",
+		Aliases: []string{"s"},
+		Short:   "Run GreenTransferScheduler CSV schedules, or queue future transfers",
 	}
 	cmd.AddCommand(scheduleRun(a), scheduleResults(a), scheduleAdd(a), scheduleList(a), scheduleRunPending(a))
 	return cmd
